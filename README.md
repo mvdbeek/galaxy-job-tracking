@@ -156,7 +156,15 @@ npm run dev start
 ### Type Checking
 ```bash
 npx tsc --noEmit
+npm run typecheck   # includes test/
 ```
+
+### Tests
+```bash
+npm test
+```
+Tests run with `node:test` against a hand-written fake of `/api/jobs` (`test/fixtures/fake-galaxy.ts`)
+and a temporary SQLite database. They never contact a Galaxy server.
 
 ### Code Formatting
 ```bash
@@ -174,10 +182,16 @@ npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/ty
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
 | `GALAXY_URL` | Galaxy instance URL | `https://usegalaxy.org` |
-| `GALAXY_API_KEY` | Galaxy API key | Required |
-| `DATABASE_URL` | PostgreSQL connection string | Required |
+| `GALAXY_API_KEY` | Galaxy API key. Use an admin key: runner, handler and `info` are admin-only | Required |
+| `DATABASE_URL` | Must match the provider in `prisma/schema.prisma` (SQLite) | `file:./galaxy-job-tracking.db` |
 | `POLL_INTERVAL_HOURS` | Job fetching interval | `1` |
-| `LOOKBACK_HOURS` | Time window for fetching | `1` |
+| `LOOKBACK_HOURS` | How far back the first fetch goes; later fetches continue from the stored cursor | `1` |
+| `FETCH_CHUNK_MINUTES` | The cursor advances after each chunk of this size | `60` |
+| `FETCH_SETTLE_LAG_MINUTES` | Fetch only up to now minus this | `2` |
+| `FETCH_OVERLAP_MINUTES` | Re-read this much before the cursor each run | `5` |
+| `FETCH_PAGE_SIZE` | Jobs per `/api/jobs` request; a full page splits the window | `500` |
+| `GALAXY_MIN_REQUEST_INTERVAL_MS` | Minimum gap between Galaxy API requests | `100` |
+| `DETAIL_RUNNER_PREFIX` | Also fetch details for ok jobs whose runner starts with this, e.g. `cyclone_pulsar` | unset |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |
 
@@ -194,7 +208,7 @@ npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/ty
 - Ensure API key has sufficient permissions
 
 ### Memory Issues with Large Datasets
-- Reduce LOOKBACK_HOURS for smaller batches
+- Reduce FETCH_CHUNK_MINUTES so the cursor advances in smaller steps
 - Use backfill command for large historical imports
 - Monitor PostgreSQL memory usage
 

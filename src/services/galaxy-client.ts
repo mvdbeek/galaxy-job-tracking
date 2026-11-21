@@ -1,65 +1,89 @@
 import createClient from 'openapi-fetch';
 import type { paths } from '../types/galaxy-api';
 import { config } from '../config';
+import { collectJobsInWindow, type TimeWindow } from './job-windows';
 
-export interface GalaxyJobsQueryParams {
-  state?: string[] | null;
-  tool_id?: string[] | null;
-  history_id?: string | null;
-  date_range_min?: string | null;
-  date_range_max?: string | null;
-  limit?: number;
-  offset?: number;
-}
+export type GalaxyJobsQueryParams = NonNullable<
+  paths['/api/jobs']['get']['parameters']['query']
+>;
 
+export const TERMINAL_STATES = ['ok', 'error', 'deleted', 'deleted_new'];
+
+// One element of GET /api/jobs as an admin sees it (JobSummary plus the
+// system details Job.to_dict adds for admins). Timestamps are naive UTC.
 export interface GalaxyJob {
   id: string;
   tool_id: string;
+  tool_version?: string | null;
   state: string;
   create_time: string;
   update_time: string;
-  history_id: string;
-  user_id?: string;
-  command_line?: string;
-  exit_code?: number;
-  traceback?: string;
-  job_stderr?: string;
-  job_stdout?: string;
-  handler?: string;
-  job_runner_external_id?: string;
-  destination_id?: string;
-  destination_params?: Record<string, unknown>;
+  history_id?: string | null;
+  user_id?: string | null;
+  command_line?: string | null;
+  exit_code?: number | null;
+  traceback?: string | null;
+  info?: string | null;
+  handler?: string | null;
+  job_runner_name?: string | null;
+  external_id?: string | null;
+  // Not returned by Galaxy 26.2; stored if a later release adds it.
+  destination_id?: string | null;
+}
+
+export interface GalaxyJobMetric {
+  name: string;
+  plugin: string;
+  raw_value: string;
+  title: string;
+  value: string;
 }
 
 export interface GalaxyJobDetails extends GalaxyJob {
-  tool_stderr?: string;
-  tool_stdout?: string;
+  job_stderr?: string | null;
+  job_stdout?: string | null;
+  tool_stderr?: string | null;
+  tool_stdout?: string | null;
   job_messages?: Array<{
     desc: string;
     error_level: number;
-  }>;
-  job_metrics?: Array<{
-    name: string;
-    plugin: string;
-    raw_value: string;
-    title: string;
-    value: string;
-  }>;
+  }> | null;
+  job_metrics?: GalaxyJobMetric[] | null;
+}
+
+export interface GalaxyApiClientOptions {
+  url?: string;
+  apiKey?: string;
+  minRequestIntervalMs?: number;
 }
 
 export class GalaxyApiClient {
   private client: ReturnType<typeof createClient<paths>>;
+  private minRequestIntervalMs: number;
+  private nextRequestAt = 0;
 
-  constructor() {
+  constructor(options: GalaxyApiClientOptions = {}) {
     this.client = createClient<paths>({
-      baseUrl: config.galaxy.url,
+      baseUrl: options.url ?? config.galaxy.url,
       headers: {
-        'X-API-KEY': config.galaxy.apiKey,
+        'X-API-KEY': options.apiKey ?? config.galaxy.apiKey,
       },
     });
+    this.minRequestIntervalMs =
+      options.minRequestIntervalMs ?? config.galaxy.minRequestIntervalMs;
+  }
+
+  // Spaces requests out so a backlog of detail calls cannot hammer Galaxy.
+  private async throttle(): Promise<void> {
+    const wait = this.nextRequestAt - Date.now();
+    if (wait > 0) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    this.nextRequestAt = Date.now() + this.minRequestIntervalMs;
   }
 
   async getJobs(params: GalaxyJobsQueryParams = {}): Promise<GalaxyJob[]> {
+    await this.throttle();
     const { data, error } = await this.client.GET('/api/jobs', {
       params: {
         query: {
@@ -76,6 +100,7 @@ export class GalaxyApiClient {
   }
 
   async getJobDetails(jobId: string): Promise<GalaxyJobDetails> {
+    await this.throttle();
     const { data, error } = await this.client.GET('/api/jobs/{job_id}', {
       params: {
         path: { job_id: jobId },
@@ -92,30 +117,56 @@ export class GalaxyApiClient {
     return data as GalaxyJobDetails;
   }
 
+  // Admin only. Runner, runner job id and handler, plus the destination's
+  // params; the destination id itself is not exposed by Galaxy 26.2.
+  async getJobDestinationParams(
+    jobId: string
+  ): Promise<Record<string, unknown>> {
+    await this.throttle();
+    const { data, error } = await this.client.GET(
+      '/api/jobs/{job_id}/destination_params',
+      {
+        params: {
+          path: { job_id: jobId },
+        },
+      }
+    );
+
+    if (error) {
+      throw new Error(
+        `Failed to fetch destination params for ${jobId}: ${JSON.stringify(error)}`
+      );
+    }
+
+    return data as Record<string, unknown>;
+  }
+
+  /**
+   * All terminal jobs whose update_time is in [startTime, endTime]. That is
+   * the column Galaxy's date_range_min/max filter on, so a job lands in the
+   * window in which it finished, however long ago it was created.
+   */
   async getTerminalJobsForTimeRange(
     startTime: Date,
     endTime: Date
   ): Promise<GalaxyJob[]> {
-    const terminalStates = ['ok', 'error', 'deleted', 'deleted_new'];
-
-    return this.getJobs({
-      state: terminalStates,
-      date_range_min: startTime.toISOString(),
-      date_range_max: endTime.toISOString(),
-      limit: 1000,
-    });
-  }
-
-  async getFailedJobsForTimeRange(
-    startTime: Date,
-    endTime: Date
-  ): Promise<GalaxyJob[]> {
-    return this.getJobs({
-      state: ['error'],
-      date_range_min: startTime.toISOString(),
-      date_range_max: endTime.toISOString(),
-      limit: 1000,
-    });
+    return collectJobsInWindow(
+      (window: TimeWindow, limit: number, offset: number) =>
+        this.getJobs({
+          state: TERMINAL_STATES,
+          view: 'admin_job_list',
+          order_by: 'update_time',
+          date_range_min: window.start.toISOString(),
+          date_range_max: window.end.toISOString(),
+          limit,
+          offset,
+        }),
+      { start: startTime, end: endTime },
+      {
+        pageSize: config.polling.pageSize,
+        minSplitMs: 1000,
+      }
+    );
   }
 }
 

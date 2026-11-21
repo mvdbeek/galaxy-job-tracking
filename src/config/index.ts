@@ -6,11 +6,14 @@ export const config = {
   galaxy: {
     url: process.env.GALAXY_URL || 'https://usegalaxy.org',
     apiKey: process.env.GALAXY_API_KEY || '',
+    minRequestIntervalMs: parseInt(
+      process.env.GALAXY_MIN_REQUEST_INTERVAL_MS || '100',
+      10
+    ),
   },
   database: {
-    url:
-      process.env.DATABASE_URL ||
-      'postgresql://localhost:5432/galaxy_job_tracking',
+    // Must match the provider in prisma/schema.prisma.
+    url: process.env.DATABASE_URL || 'file:./galaxy-job-tracking.db',
   },
   app: {
     nodeEnv: process.env.NODE_ENV || 'development',
@@ -18,7 +21,17 @@ export const config = {
   },
   polling: {
     intervalHours: parseInt(process.env.POLL_INTERVAL_HOURS || '1', 10),
+    // Only used for the first run, before there is a cursor.
     lookbackHours: parseInt(process.env.LOOKBACK_HOURS || '1', 10),
+    chunkMinutes: parseInt(process.env.FETCH_CHUNK_MINUTES || '60', 10),
+    settleLagMinutes: parseInt(process.env.FETCH_SETTLE_LAG_MINUTES || '2', 10),
+    overlapMinutes: parseInt(process.env.FETCH_OVERLAP_MINUTES || '5', 10),
+    pageSize: parseInt(process.env.FETCH_PAGE_SIZE || '500', 10),
+  },
+  details: {
+    // Error jobs always get details. ok jobs whose runner starts with this
+    // do too, e.g. cyclone_pulsar during the rollout.
+    runnerPrefix: process.env.DETAIL_RUNNER_PREFIX || null,
   },
 };
 

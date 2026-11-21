@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
-import type { GalaxyJob } from './galaxy-client';
+import type { GalaxyJob, GalaxyJobMetric } from './galaxy-client';
+import { parseGalaxyDateTime } from '../utils/galaxy-time';
 
 export class DatabaseService {
   private prisma: PrismaClient;
@@ -16,74 +17,132 @@ export class DatabaseService {
     await this.prisma.$disconnect();
   }
 
-  async upsertJob(job: GalaxyJob): Promise<void> {
-    await this.prisma.job.upsert({
-      where: { id: job.id },
-      update: {
-        state: job.state,
-        updatedTime: new Date(job.update_time),
-        exitCode: job.exit_code || null,
-        traceback: job.traceback || null,
-        commandLine: job.command_line || null,
-        handler: job.handler || null,
-        destination: job.destination_id || null,
+  async upsertJobs(jobs: GalaxyJob[]): Promise<void> {
+    await this.prisma.$transaction(
+      jobs.map((job) => {
+        // user_email from the admin view is deliberately not stored.
+        const fields = {
+          toolVersion: job.tool_version ?? null,
+          state: job.state,
+          updatedTime: parseGalaxyDateTime(job.update_time),
+          exitCode: job.exit_code ?? null,
+          traceback: job.traceback ?? null,
+          info: job.info ?? null,
+          commandLine: job.command_line ?? null,
+          handler: job.handler ?? null,
+          jobRunnerName: job.job_runner_name ?? null,
+          externalId: job.external_id ?? null,
+          destination: job.destination_id ?? null,
+        };
+        return this.prisma.job.upsert({
+          where: { id: job.id },
+          update: fields,
+          create: {
+            ...fields,
+            id: job.id,
+            toolId: job.tool_id,
+            createdTime: parseGalaxyDateTime(job.create_time),
+            historyId: job.history_id ?? null,
+            userId: job.user_id ?? null,
+          },
+        });
+      })
+    );
+  }
+
+  // State and update time as last stored, and whether details were fetched
+  // since, so re-reading an overlapping window does not refetch them.
+  async getStoredJobs(
+    ids: string[]
+  ): Promise<
+    Map<
+      string,
+      { state: string; updatedTime: Date; detailsFetchedAt: Date | null }
+    >
+  > {
+    const rows = await this.prisma.job.findMany({
+      where: { id: { in: ids } },
+      select: {
+        id: true,
+        state: true,
+        updatedTime: true,
+        detailsFetchedAt: true,
       },
-      create: {
-        id: job.id,
-        toolId: job.tool_id,
-        state: job.state,
-        createdTime: new Date(job.create_time),
-        updatedTime: new Date(job.update_time),
-        historyId: job.history_id,
-        userId: job.user_id || null,
-        commandLine: job.command_line || null,
-        exitCode: job.exit_code || null,
-        traceback: job.traceback || null,
-        handler: job.handler || null,
-        destination: job.destination_id || null,
+    });
+    return new Map(rows.map((row) => [row.id, row]));
+  }
+
+  async getJobsMissingDetails(
+    since: Date,
+    runnerPrefix: string | null,
+    limit: number
+  ): Promise<Array<{ id: string; state: string; info: string | null }>> {
+    return this.prisma.job.findMany({
+      where: {
+        detailsFetchedAt: null,
+        updatedTime: { gte: since },
+        OR: [
+          { state: 'error' },
+          ...(runnerPrefix
+            ? [{ state: 'ok', jobRunnerName: { startsWith: runnerPrefix } }]
+            : []),
+        ],
       },
+      select: { id: true, state: true, info: true },
+      orderBy: { updatedTime: 'asc' },
+      take: limit,
     });
   }
 
-  async storeJobError(
+  /**
+   * Replaces whatever an earlier fetch stored for this job, so a job seen
+   * again in an overlapping window is not counted twice.
+   */
+  async storeJobDetails(
     jobId: string,
-    stderr?: string,
-    stdout?: string,
-    errorType?: string,
-    errorMessage?: string
+    details: {
+      destinationParams: Record<string, unknown> | null;
+      runStartTime: Date | null;
+      runEndTime: Date | null;
+      metrics: GalaxyJobMetric[];
+      error: {
+        stderr: string | null;
+        stdout: string | null;
+        errorType: string;
+        errorMessage: string;
+      } | null;
+    }
   ): Promise<void> {
-    await this.prisma.jobError.create({
-      data: {
-        jobId,
-        stderr: stderr || null,
-        stdout: stdout || null,
-        errorType: errorType || null,
-        errorMessage: errorMessage || null,
-      },
-    });
-  }
-
-  async storeJobMetrics(
-    jobId: string,
-    metrics: Array<{
-      name: string;
-      plugin: string;
-      raw_value: string;
-      title: string;
-      value: string;
-    }>
-  ): Promise<void> {
-    const metricData = metrics.map((metric) => ({
-      jobId,
-      metricType: metric.plugin,
-      metricName: metric.name,
-      metricValue: metric.raw_value,
-      metricUnit: this.extractUnit(metric.value) || null,
-    }));
-
-    await this.prisma.jobMetric.createMany({
-      data: metricData,
-    });
+    await this.prisma.$transaction([
+      this.prisma.job.update({
+        where: { id: jobId },
+        data: {
+          destinationParams: details.destinationParams
+            ? JSON.stringify(details.destinationParams)
+            : null,
+          runStartTime: details.runStartTime,
+          runEndTime: details.runEndTime,
+          detailsFetchedAt: new Date(),
+        },
+      }),
+      this.prisma.jobMetric.deleteMany({ where: { jobId } }),
+      this.prisma.jobMetric.createMany({
+        data: details.metrics.map((metric) => ({
+          jobId,
+          metricType: metric.plugin,
+          metricName: metric.name,
+          metricValue: metric.raw_value,
+          metricUnit: this.extractUnit(metric.value) || null,
+        })),
+      }),
+      details.error
+        ? this.prisma.jobError.upsert({
+            where: { jobId },
+            update: details.error,
+            create: { jobId, ...details.error },
+          })
+        : this.prisma.jobError.deleteMany({ where: { jobId } }),
+    ]);
   }
 
   private extractUnit(valueString: string): string | undefined {

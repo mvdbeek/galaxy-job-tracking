@@ -31,7 +31,7 @@ async function main(): Promise<void> {
         await scheduler.runOnce();
         break;
 
-      case 'backfill':
+      case 'backfill': {
         const startDate = args[1];
         const endDate = args[2];
         if (!startDate || !endDate) {
@@ -41,6 +41,7 @@ async function main(): Promise<void> {
         }
         await scheduler.backfill(startDate, endDate);
         break;
+      }
 
       case 'stats':
         await showStats(args[1], args[2]);
@@ -185,9 +186,11 @@ Examples:
 Environment Variables:
   GALAXY_URL                     Galaxy instance URL (required)
   GALAXY_API_KEY                 Galaxy API key (required)
-  DATABASE_URL                   PostgreSQL connection string (required)
+  DATABASE_URL                   SQLite URL, e.g. file:./galaxy-job-tracking.db
   POLL_INTERVAL_HOURS           Job polling interval in hours (default: 1)
-  LOOKBACK_HOURS                Time window for job fetching (default: 1)
+  LOOKBACK_HOURS                How far back the first fetch goes (default: 1)
+  FETCH_CHUNK_MINUTES           Cursor advances after each chunk (default: 60)
+  DETAIL_RUNNER_PREFIX          Also fetch details for ok jobs on these runners
 `);
 }
 

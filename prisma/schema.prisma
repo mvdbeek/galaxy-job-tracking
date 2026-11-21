@@ -11,45 +11,59 @@ datasource db {
 }
 
 model Job {
-  id               String            @id
-  toolId           String            @map("tool_id")
-  state            String
-  createdTime      DateTime          @map("created_time")
-  updatedTime      DateTime          @map("updated_time")
-  handler          String?
-  destination      String?
-  historyId        String?           @map("history_id")
-  userId           String?           @map("user_id")
-  commandLine      String?           @map("command_line")
-  exitCode         Int?              @map("exit_code")
-  traceback        String?
-  
+  id                String            @id
+  toolId            String            @map("tool_id")
+  toolVersion       String?           @map("tool_version")
+  state             String
+  // Naive UTC in Galaxy, stored as UTC here. Galaxy's date_range filter
+  // applies to update_time, so for a terminal job it is when it finished.
+  createdTime       DateTime          @map("created_time")
+  updatedTime       DateTime          @map("updated_time")
+  handler           String?
+  // Galaxy 26.2 does not expose the destination id; null until it does.
+  destination       String?
+  jobRunnerName     String?           @map("job_runner_name")
+  externalId        String?           @map("job_runner_external_id")
+  // JSON from /api/jobs/{id}/destination_params, for jobs that get details.
+  destinationParams String?           @map("destination_params")
+  historyId         String?           @map("history_id")
+  userId            String?           @map("user_id")
+  commandLine       String?           @map("command_line")
+  exitCode          Int?              @map("exit_code")
+  traceback         String?
+  info              String?
+  // From the core job metrics (start_epoch, end_epoch), when details exist.
+  runStartTime      DateTime?         @map("run_start_time")
+  runEndTime        DateTime?         @map("run_end_time")
+  detailsFetchedAt  DateTime?         @map("details_fetched_at")
+
   // Relations
   jobErrors        JobError[]
   jobMetrics       JobMetric[]
-  
+
   @@map("jobs")
   @@index([toolId])
   @@index([state])
   @@index([createdTime])
+  @@index([updatedTime])
   @@index([handler])
   @@index([destination])
+  @@index([jobRunnerName])
 }
 
 model JobError {
   id            Int      @id @default(autoincrement())
-  jobId         String   @map("job_id")
+  jobId         String   @unique @map("job_id")
   stderr        String?
   stdout        String?
   errorType     String?  @map("error_type")
   errorMessage  String?  @map("error_message")
   createdAt     DateTime @default(now()) @map("created_at")
-  
+
   // Relations
   job           Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  
+
   @@map("job_errors")
-  @@index([jobId])
   @@index([errorType])
 }
 
@@ -61,12 +75,12 @@ model JobMetric {
   metricValue String   @map("metric_value")
   metricUnit  String?  @map("metric_unit")
   createdAt   DateTime @default(now()) @map("created_at")
-  
+
   // Relations
   job         Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  
+
   @@map("job_metrics")
-  @@index([jobId])
+  @@unique([jobId, metricType, metricName])
   @@index([metricType])
   @@index([metricName])
 }

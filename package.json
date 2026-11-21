@@ -8,11 +8,13 @@
     "start": "npm run build && node dist/index.js start",
     "dev": "ts-node src/index.ts",
     "watch": "ts-node --watch src/index.ts",
-    "lint": "eslint src/**/*.ts",
-    "format": "prettier --write src/**/*.ts",
+    "lint": "eslint 'src/**/*.ts' 'test/**/*.ts'",
+    "format": "prettier --write 'src/**/*.ts' 'test/**/*.ts'",
     "db:push": "npx prisma db push",
     "db:migrate": "npx prisma migrate dev",
-    "db:generate": "npx prisma generate"
+    "db:generate": "npx prisma generate",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "test": "TS_NODE_PROJECT=tsconfig.test.json node --require ts-node/register --test 'test/**/*.test.ts'"
   },
   "keywords": [
     "galaxy",

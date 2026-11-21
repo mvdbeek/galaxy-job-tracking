@@ -1,0 +1,191 @@
+import { testDbDir, setFetchHandler } from './fixtures/test-env';
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
+import { PrismaClient } from '@prisma/client';
+import { jobFetcher } from '../src/services/job-fetcher';
+import { database } from '../src/services/database';
+import type {
+  GalaxyJob,
+  GalaxyJobDetails,
+} from '../src/services/galaxy-client';
+import { adminJob, fakeGalaxy } from './fixtures/fake-galaxy';
+
+const okPulsar: GalaxyJob = {
+  ...adminJob(0xa, '2026-11-21T10:30:00.000000'),
+  create_time: '2026-11-21T10:00:00.500000',
+};
+const oomPulsar: GalaxyJob = {
+  ...adminJob(0xb, '2026-11-21T11:58:00.000000', 'error'),
+  exit_code: null,
+  info: 'This job was terminated because it used more memory than it was allocated.',
+};
+const okSlurm: GalaxyJob = {
+  ...adminJob(0xc, '2026-11-21T11:00:00.000000'),
+  job_runner_name: 'slurm',
+};
+
+function details(job: GalaxyJob, start: number, end: number): GalaxyJobDetails {
+  // GET /api/jobs/{id}?full=true has no info field.
+  return {
+    ...job,
+    info: undefined,
+    job_stderr: '',
+    tool_stderr: '',
+    job_messages: [],
+    job_metrics: [
+      {
+        name: 'start_epoch',
+        plugin: 'core',
+        raw_value: String(start),
+        title: '',
+        value: '',
+      },
+      {
+        name: 'end_epoch',
+        plugin: 'core',
+        raw_value: String(end),
+        title: '',
+        value: '',
+      },
+      {
+        name: 'galaxy_slots',
+        plugin: 'core',
+        raw_value: '4',
+        title: '',
+        value: '4',
+      },
+    ],
+  };
+}
+
+const startA = Date.parse('2026-11-21T10:10:00Z') / 1000;
+const detailsById: Record<string, GalaxyJobDetails> = {
+  [okPulsar.id]: details(okPulsar, startA, startA + 600),
+  [oomPulsar.id]: details(oomPulsar, startA, startA + 60),
+};
+
+const galaxy = fakeGalaxy([okPulsar, oomPulsar, okSlurm]);
+let listingFails = false;
+
+setFetchHandler(async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input.toString());
+  const match = url.pathname.match(
+    /^\/api\/jobs\/([^/]+)(\/destination_params)?$/
+  );
+  if (match) {
+    galaxy.requests.push(url);
+    const body = match[2]
+      ? {
+          Runner: 'cyclone_pulsar',
+          Handler: 'handler0',
+          submit_native_specification: '--mem=8000',
+        }
+      : detailsById[match[1]];
+    return new Response(JSON.stringify(body), {
+      status: body ? 200 : 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  if (listingFails) {
+    return new Response(JSON.stringify({ err_msg: 'boom' }), { status: 500 });
+  }
+  return galaxy.fetch(input, init);
+});
+
+const prisma = new PrismaClient();
+
+function detailRequests(): number {
+  return galaxy.requests.filter((url) => url.pathname !== '/api/jobs').length;
+}
+
+describe('JobFetcherService.fetchNewJobs', () => {
+  before(async () => {
+    execFileSync(
+      'node_modules/.bin/prisma',
+      ['db', 'push', '--skip-generate'],
+      {
+        env: process.env,
+        stdio: 'ignore',
+      }
+    );
+    await database.connect();
+  });
+
+  after(async () => {
+    await database.disconnect();
+    await prisma.$disconnect();
+    rmSync(testDbDir, { recursive: true, force: true });
+  });
+
+  it('stores runner, external id and run times, and moves the cursor', async () => {
+    const result = await jobFetcher.fetchNewJobs(
+      new Date('2026-11-21T12:02:00Z')
+    );
+
+    // okSlurm sits on the 11:00 boundary, which both windows include
+    assert.equal(result.totalJobsFetched, 4);
+    assert.equal(await prisma.job.count(), 3);
+    assert.deepEqual(result.errors, []);
+    // details and destination_params for the two cyclone_pulsar jobs only
+    assert.equal(detailRequests(), 4);
+
+    const a = await prisma.job.findUniqueOrThrow({
+      where: { id: okPulsar.id },
+    });
+    assert.equal(a.jobRunnerName, 'cyclone_pulsar');
+    assert.equal(a.externalId, String(0xa));
+    assert.equal(a.createdTime.toISOString(), '2026-11-21T10:00:00.500Z');
+    assert.equal(a.runStartTime?.toISOString(), '2026-11-21T10:10:00.000Z');
+    assert.equal(a.runEndTime?.toISOString(), '2026-11-21T10:20:00.000Z');
+    assert.match(a.destinationParams ?? '', /--mem=8000/);
+
+    const c = await prisma.job.findUniqueOrThrow({ where: { id: okSlurm.id } });
+    assert.equal(c.jobRunnerName, 'slurm');
+    assert.equal(c.detailsFetchedAt, null);
+
+    // info only comes from the job list, and the category depends on it
+    const error = await prisma.jobError.findUniqueOrThrow({
+      where: { jobId: oomPulsar.id },
+    });
+    assert.equal(error.errorType, 'memory_limit_reached');
+
+    const cursor = await database.getLastProcessedTime('job-fetcher');
+    assert.equal(cursor?.toISOString(), '2026-11-21T12:00:00.000Z');
+  });
+
+  it('re-reads the overlap without duplicating metrics, errors or detail calls', async () => {
+    const before = detailRequests();
+
+    const result = await jobFetcher.fetchNewJobs(
+      new Date('2026-11-21T12:10:00Z')
+    );
+
+    // 11:55 to 12:08 holds the OOM job again
+    assert.equal(result.totalJobsFetched, 1);
+    assert.equal(detailRequests(), before);
+    assert.equal(
+      await prisma.jobError.count({ where: { jobId: oomPulsar.id } }),
+      1
+    );
+    assert.equal(
+      await prisma.jobMetric.count({ where: { jobId: oomPulsar.id } }),
+      3
+    );
+  });
+
+  it('keeps the cursor when the listing fails', async () => {
+    listingFails = true;
+    try {
+      const result = await jobFetcher.fetchNewJobs(
+        new Date('2026-11-21T14:00:00Z')
+      );
+      assert.equal(result.errors.length, 1);
+    } finally {
+      listingFails = false;
+    }
+    const cursor = await database.getLastProcessedTime('job-fetcher');
+    assert.equal(cursor?.toISOString(), '2026-11-21T12:08:00.000Z');
+  });
+});
