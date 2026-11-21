@@ -2,6 +2,16 @@ import { PrismaClient } from '@prisma/client';
 import type { GalaxyJob, GalaxyJobMetric } from './galaxy-client';
 import { parseGalaxyDateTime } from '../utils/galaxy-time';
 
+export interface JobOutputRecord {
+  datasetId: string;
+  name: string;
+  fileSize: number | null;
+  state: string | null;
+  extension: string | null;
+  deleted: boolean;
+  purged: boolean;
+}
+
 export class DatabaseService {
   private prisma: PrismaClient;
 
@@ -106,6 +116,7 @@ export class DatabaseService {
       runStartTime: Date | null;
       runEndTime: Date | null;
       metrics: GalaxyJobMetric[];
+      outputs: JobOutputRecord[];
       error: {
         stderr: string | null;
         stdout: string | null;
@@ -135,6 +146,14 @@ export class DatabaseService {
           metricName: metric.name,
           metricValue: metric.raw_value,
           metricUnit: this.extractUnit(metric.value) || null,
+        })),
+      }),
+      this.prisma.jobOutput.deleteMany({ where: { jobId } }),
+      this.prisma.jobOutput.createMany({
+        data: details.outputs.map((output) => ({
+          ...output,
+          jobId,
+          fileSize: output.fileSize === null ? null : BigInt(output.fileSize),
         })),
       }),
       details.error
@@ -218,6 +237,111 @@ export class DatabaseService {
         count: error._count.errorType,
       })),
     };
+  }
+
+  // Terminal jobs by runner and state, by update (finish) time.
+  async getRunnerSummary(
+    start: Date,
+    end: Date
+  ): Promise<
+    Array<{
+      runner: string | null;
+      state: string;
+      jobs: number;
+      detailed: number;
+    }>
+  > {
+    const where = { updatedTime: { gte: start, lte: end } };
+    const [all, detailed] = await Promise.all([
+      this.prisma.job.groupBy({
+        by: ['jobRunnerName', 'state'],
+        where,
+        _count: { _all: true },
+      }),
+      this.prisma.job.groupBy({
+        by: ['jobRunnerName', 'state'],
+        where: { ...where, detailsFetchedAt: { not: null } },
+        _count: { _all: true },
+      }),
+    ]);
+    const key = (row: {
+      jobRunnerName: string | null;
+      state: string;
+    }): string => `${row.jobRunnerName}\t${row.state}`;
+    const detailedCounts = new Map(
+      detailed.map((row) => [key(row), row._count._all])
+    );
+    return all
+      .map((row) => ({
+        runner: row.jobRunnerName,
+        state: row.state,
+        jobs: row._count._all,
+        detailed: detailedCounts.get(key(row)) ?? 0,
+      }))
+      .sort((a, b) => b.jobs - a.jobs);
+  }
+
+  /**
+   * B2: ok jobs with an empty output, per runner and tool, against the ok
+   * jobs whose outputs were sized. Only tools with at least one empty output
+   * are returned.
+   */
+  async getEmptyOutputSummary(
+    start: Date,
+    end: Date
+  ): Promise<
+    Array<{
+      runner: string | null;
+      toolId: string;
+      sizedJobs: number;
+      emptyJobs: number;
+      emptyOutputs: number;
+    }>
+  > {
+    const jobs = await this.prisma.job.findMany({
+      where: {
+        state: 'ok',
+        updatedTime: { gte: start, lte: end },
+        jobOutputs: { some: {} },
+      },
+      select: {
+        toolId: true,
+        jobRunnerName: true,
+        jobOutputs: { select: { fileSize: true, state: true } },
+      },
+    });
+
+    const groups = new Map<
+      string,
+      {
+        runner: string | null;
+        toolId: string;
+        sizedJobs: number;
+        emptyJobs: number;
+        emptyOutputs: number;
+      }
+    >();
+    for (const job of jobs) {
+      const key = `${job.jobRunnerName}\t${job.toolId}`;
+      const group = groups.get(key) ?? {
+        runner: job.jobRunnerName,
+        toolId: job.toolId,
+        sizedJobs: 0,
+        emptyJobs: 0,
+        emptyOutputs: 0,
+      };
+      // A deferred or discarded dataset has no file; only ok ones count.
+      const empty = job.jobOutputs.filter(
+        (output) => output.state === 'ok' && output.fileSize === BigInt(0)
+      ).length;
+      group.sizedJobs++;
+      group.emptyJobs += empty > 0 ? 1 : 0;
+      group.emptyOutputs += empty;
+      groups.set(key, group);
+    }
+    return Array.from(groups.values())
+      .filter((group) => group.emptyJobs > 0)
+      .sort((a, b) => b.emptyJobs - a.emptyJobs);
   }
 
   async storeJobAggregate(

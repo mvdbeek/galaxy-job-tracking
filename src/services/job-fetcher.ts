@@ -1,10 +1,11 @@
 import {
   galaxyClient,
+  type GalaxyDatasetSummary,
   type GalaxyJob,
   type GalaxyJobDetails,
   type GalaxyJobMetric,
 } from './galaxy-client';
-import { database } from './database';
+import { database, type JobOutputRecord } from './database';
 import { config } from '../config';
 import { categorizeError, extractErrorMessage } from './error-classifier';
 import { planWindows } from './job-windows';
@@ -17,6 +18,9 @@ const BATCH_SIZE = 500;
 // Jobs whose details failed to load are retried for this long.
 const DETAIL_RETRY_MS = 7 * 24 * 60 * MINUTE;
 const DETAIL_RETRY_BATCH = 200;
+// Output ids per datasets request, which keeps the URL short for jobs that
+// discover many datasets.
+const OUTPUT_BATCH = 100;
 
 export interface JobFetchResult {
   totalJobsFetched: number;
@@ -171,6 +175,7 @@ export class JobFetcherService {
       job.id
     );
     const metrics = details.job_metrics ?? [];
+    const outputs = job.state === 'ok' ? await this.outputSizes(details) : [];
 
     await database.storeJobDetails(job.id, {
       info: details.info,
@@ -178,6 +183,7 @@ export class JobFetcherService {
       runStartTime: epochMetric(metrics, 'start_epoch'),
       runEndTime: epochMetric(metrics, 'end_epoch'),
       metrics,
+      outputs,
       error:
         job.state === 'error'
           ? {
@@ -198,6 +204,49 @@ export class JobFetcherService {
       (o) => o.src === 'hda'
     );
     return output ? galaxyClient.getDatasetMiscInfo(output.id) : null;
+  }
+
+  /**
+   * Sizes of an ok job's output datasets, for the 0-byte-output check. One
+   * request per job, plus one per output the job's history does not hold.
+   */
+  private async outputSizes(
+    details: GalaxyJobDetails
+  ): Promise<JobOutputRecord[]> {
+    const names = new Map<string, string>();
+    for (const [name, output] of Object.entries(details.outputs ?? {})) {
+      if (output.src === 'hda' && !names.has(output.id)) {
+        names.set(output.id, name);
+      }
+    }
+    const ids = Array.from(names.keys());
+
+    const found = new Map<string, GalaxyDatasetSummary>();
+    if (details.history_id) {
+      for (let i = 0; i < ids.length; i += OUTPUT_BATCH) {
+        const summaries = await galaxyClient.getDatasetSummaries(
+          details.history_id,
+          ids.slice(i, i + OUTPUT_BATCH)
+        );
+        summaries.forEach((summary) => found.set(summary.id, summary));
+      }
+    }
+
+    const records: JobOutputRecord[] = [];
+    for (const id of ids) {
+      const dataset =
+        found.get(id) ?? (await galaxyClient.getDatasetSummary(id));
+      records.push({
+        datasetId: id,
+        name: names.get(id) as string,
+        fileSize: dataset.file_size ?? null,
+        state: dataset.state ?? null,
+        extension: dataset.extension ?? null,
+        deleted: dataset.deleted ?? false,
+        purged: dataset.purged ?? false,
+      });
+    }
+    return records;
   }
 
   private async retryMissingDetails(now: Date): Promise<JobFetchResult> {

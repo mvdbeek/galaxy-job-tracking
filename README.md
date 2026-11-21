@@ -176,6 +176,47 @@ npm run lint
 npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/types/galaxy-api.ts
 ```
 
+## Running as a systemd user service
+
+Keep the configuration in an environment file outside the checkout, with the
+key in its own file (`chmod 600`):
+
+```env
+GALAXY_URL=https://usegalaxy.org
+GALAXY_API_KEY_FILE=/path/to/usegalaxy.org.key
+DATABASE_URL=file:/path/to/data/main.db
+NODE_ENV=production
+POLL_INTERVAL_MINUTES=10
+LOOKBACK_HOURS=168
+GALAXY_MIN_REQUEST_INTERVAL_MS=250
+DETAIL_RUNNER_PREFIXES=cyclone_pulsar
+```
+
+`~/.config/systemd/user/galaxy-job-tracking.service`:
+
+```ini
+[Unit]
+Description=galaxy-job-tracking
+After=network-online.target
+
+[Service]
+WorkingDirectory=/path/to/galaxy-job-tracking
+EnvironmentFile=/path/to/main.env
+ExecStartPre=/usr/bin/env npx prisma migrate deploy
+ExecStart=/usr/bin/env node dist/index.js start
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+```
+
+Then `npm run build`, `systemctl --user daemon-reload` and
+`systemctl --user enable --now galaxy-job-tracking`. Run
+`loginctl enable-linger` once so it keeps running while you are logged out.
+On the first start, the fetcher reads `LOOKBACK_HOURS` back, one chunk at a
+time, and the cursor survives restarts.
+
 ## Configuration Options
 
 | Environment Variable | Description | Default |

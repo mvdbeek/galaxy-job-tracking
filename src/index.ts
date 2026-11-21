@@ -19,12 +19,16 @@ async function main(): Promise<void> {
   try {
     switch (command) {
       case 'start':
+        // SIGTERM is what systemd sends on stop. Registered first, because the
+        // first run can spend hours on the initial lookback.
+        for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+          process.on(signal, async () => {
+            console.log(`\nReceived ${signal}, shutting down gracefully...`);
+            await scheduler.stop();
+            process.exit(0);
+          });
+        }
         await scheduler.start();
-        process.on('SIGINT', async () => {
-          console.log('\nReceived SIGINT, shutting down gracefully...');
-          await scheduler.stop();
-          process.exit(0);
-        });
         break;
 
       case 'run-once':
@@ -57,6 +61,14 @@ async function main(): Promise<void> {
 
       case 'destinations':
         await showDestinationStats(args[1], args[2]);
+        break;
+
+      case 'runners':
+        await showRunnerStats(args[1], args[2]);
+        break;
+
+      case 'empty-outputs':
+        await showEmptyOutputs(args[1], args[2]);
         break;
 
       default:
@@ -158,6 +170,62 @@ async function showDestinationStats(startDate?: string, endDate?: string): Promi
   await database.disconnect();
 }
 
+function dateRange(startDate?: string, endDate?: string): [Date, Date] {
+  const end = endDate ? new Date(endDate) : new Date();
+  const start = startDate
+    ? new Date(startDate)
+    : new Date(end.getTime() - 24 * 60 * 60 * 1000);
+  return [start, end];
+}
+
+async function showRunnerStats(
+  startDate?: string,
+  endDate?: string
+): Promise<void> {
+  const [start, end] = dateRange(startDate, endDate);
+  await database.connect();
+
+  console.log(
+    `\nJobs by runner, finished ${start.toISOString()} to ${end.toISOString()}`
+  );
+  console.log('='.repeat(80));
+  console.log(
+    `${'runner'.padEnd(30)} ${'state'.padEnd(12)} ${'jobs'.padStart(8)} ${'detailed'.padStart(9)}`
+  );
+  for (const row of await database.getRunnerSummary(start, end)) {
+    console.log(
+      `${String(row.runner).padEnd(30)} ${row.state.padEnd(12)} ${String(row.jobs).padStart(8)} ${String(row.detailed).padStart(9)}`
+    );
+  }
+
+  await database.disconnect();
+}
+
+async function showEmptyOutputs(
+  startDate?: string,
+  endDate?: string
+): Promise<void> {
+  const [start, end] = dateRange(startDate, endDate);
+  await database.connect();
+
+  console.log(
+    `\nok jobs with a 0-byte output, finished ${start.toISOString()} to ${end.toISOString()}`
+  );
+  console.log('='.repeat(80));
+  const rows = await database.getEmptyOutputSummary(start, end);
+  if (rows.length === 0) {
+    console.log('None among the jobs whose outputs were sized.');
+  }
+  for (const row of rows) {
+    console.log(`${row.runner}  ${row.toolId}`);
+    console.log(
+      `   ${row.emptyJobs} of ${row.sizedJobs} sized jobs, ${row.emptyOutputs} empty outputs`
+    );
+  }
+
+  await database.disconnect();
+}
+
 function showUsage(): void {
   console.log(`
 Galaxy Job Tracking System
@@ -173,6 +241,8 @@ Commands:
   top-errors [start] [end]       Show top failing tools
   handlers [start] [end]         Show handler performance statistics
   destinations [start] [end]     Show destination performance statistics
+  runners [start] [end]          Jobs per runner and state, and how many got details
+  empty-outputs [start] [end]    ok jobs with a 0-byte output (B2), per runner and tool
 
 Examples:
   npm run dev start

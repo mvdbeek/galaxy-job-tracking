@@ -40,6 +40,7 @@ model Job {
   // Relations
   jobErrors        JobError[]
   jobMetrics       JobMetric[]
+  jobOutputs       JobOutput[]
 
   @@map("jobs")
   @@index([toolId])
@@ -83,6 +84,30 @@ model JobMetric {
   @@unique([jobId, metricType, metricName])
   @@index([metricType])
   @@index([metricName])
+}
+
+// Output datasets of ok jobs that get details, for the 0-byte-output check
+// (B2). Rows are replaced whenever the job's details are fetched again.
+model JobOutput {
+  id         Int      @id @default(autoincrement())
+  jobId      String   @map("job_id")
+  datasetId  String   @map("dataset_id")
+  // The job's output name; discovered datasets are named
+  // __new_primary_file_<output>|<element identifier>__.
+  name       String
+  // Null when Galaxy has no size, e.g. for a purged dataset.
+  fileSize   BigInt?  @map("file_size")
+  state      String?
+  extension  String?
+  deleted    Boolean  @default(false)
+  purged     Boolean  @default(false)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  job        Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@map("job_outputs")
+  @@unique([jobId, datasetId])
+  @@index([fileSize])
 }
 
 model JobAggregate {

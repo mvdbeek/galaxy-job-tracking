@@ -57,6 +57,18 @@ export interface GalaxyJobDetails extends GalaxyJob {
   job_metrics?: GalaxyJobMetric[] | null;
 }
 
+// The keys requested from the datasets API for output sizes.
+export interface GalaxyDatasetSummary {
+  id: string;
+  file_size?: number | null;
+  state?: string | null;
+  extension?: string | null;
+  deleted?: boolean | null;
+  purged?: boolean | null;
+}
+
+const DATASET_SUMMARY_KEYS = 'id,file_size,state,extension,deleted,purged';
+
 export interface GalaxyApiClientOptions {
   url?: string;
   apiKey?: string;
@@ -142,6 +154,58 @@ export class GalaxyApiClient {
     }
 
     return (data as { misc_info?: string | null }).misc_info ?? null;
+  }
+
+  /**
+   * Sizes of the given datasets in one history. With a history_id the
+   * datasets API does not restrict results to the caller's own histories,
+   * so this works for any user's job with an admin key.
+   */
+  async getDatasetSummaries(
+    historyId: string,
+    datasetIds: string[]
+  ): Promise<GalaxyDatasetSummary[]> {
+    await this.throttle();
+    const { data, error } = await this.client.GET('/api/datasets', {
+      params: {
+        query: {
+          history_id: historyId,
+          q: ['type_id-in'],
+          qv: [datasetIds.map((id) => `dataset-${id}`).join(',')],
+          keys: DATASET_SUMMARY_KEYS,
+          limit: datasetIds.length,
+        },
+      },
+    });
+
+    if (error) {
+      throw new Error(
+        `Failed to fetch datasets in history ${historyId}: ${JSON.stringify(error)}`
+      );
+    }
+
+    return data as GalaxyDatasetSummary[];
+  }
+
+  async getDatasetSummary(datasetId: string): Promise<GalaxyDatasetSummary> {
+    await this.throttle();
+    const { data, error } = await this.client.GET(
+      '/api/datasets/{dataset_id}',
+      {
+        params: {
+          path: { dataset_id: datasetId },
+          query: { keys: DATASET_SUMMARY_KEYS },
+        },
+      }
+    );
+
+    if (error) {
+      throw new Error(
+        `Failed to fetch dataset ${datasetId}: ${JSON.stringify(error)}`
+      );
+    }
+
+    return data as GalaxyDatasetSummary;
   }
 
   // Admin only. Runner, runner job id and handler, plus the destination's
