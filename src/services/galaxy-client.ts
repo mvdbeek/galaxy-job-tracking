@@ -73,11 +73,31 @@ export interface GalaxyApiClientOptions {
   url?: string;
   apiKey?: string;
   minRequestIntervalMs?: number;
+  // First wait after a refused request; doubles on each retry.
+  backoffMs?: number;
+  maxRetries?: number;
+}
+
+// Galaxy or its proxy is overloaded or restarting: wait, then try again.
+const RETRY_STATUSES = new Set([429, 502, 503, 504]);
+const MAX_WAIT_MS = 5 * 60 * 1000;
+
+function retryAfterMs(response: Response): number {
+  const seconds = Number(response.headers.get('Retry-After'));
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export class GalaxyApiClient {
   private client: ReturnType<typeof createClient<paths>>;
   private minRequestIntervalMs: number;
+  // Starts at minRequestIntervalMs, grows after a refusal and decays back.
+  private requestIntervalMs: number;
+  private backoffMs: number;
+  private maxRetries: number;
   private nextRequestAt = 0;
 
   constructor(options: GalaxyApiClientOptions = {}) {
@@ -86,22 +106,59 @@ export class GalaxyApiClient {
       headers: {
         'X-API-KEY': options.apiKey ?? config.galaxy.apiKey,
       },
+      fetch: (request) => this.send(request),
     });
     this.minRequestIntervalMs =
       options.minRequestIntervalMs ?? config.galaxy.minRequestIntervalMs;
+    this.requestIntervalMs = this.minRequestIntervalMs;
+    this.backoffMs = options.backoffMs ?? 1000;
+    this.maxRetries = options.maxRetries ?? 5;
   }
 
   // Spaces requests out so a backlog of detail calls cannot hammer Galaxy.
   private async throttle(): Promise<void> {
     const wait = this.nextRequestAt - Date.now();
     if (wait > 0) {
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      await sleep(wait);
     }
-    this.nextRequestAt = Date.now() + this.minRequestIntervalMs;
+    this.nextRequestAt = Date.now() + this.requestIntervalMs;
+  }
+
+  /**
+   * Sends every request. A 429 or a 502-504 is retried after Retry-After or
+   * an exponential back-off, and every later request is spaced at least as
+   * far apart as that first wait, decaying back over the next requests.
+   */
+  private async send(request: Request): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      await this.throttle();
+      const response = await globalThis.fetch(request.clone());
+      if (!RETRY_STATUSES.has(response.status) || attempt >= this.maxRetries) {
+        if (response.ok) {
+          this.requestIntervalMs = Math.max(
+            this.minRequestIntervalMs,
+            this.requestIntervalMs * 0.95
+          );
+        }
+        return response;
+      }
+      await response.body?.cancel();
+      const wait = Math.min(
+        MAX_WAIT_MS,
+        Math.max(retryAfterMs(response), this.backoffMs * 2 ** attempt)
+      );
+      this.requestIntervalMs = Math.max(
+        this.requestIntervalMs,
+        Math.min(wait, this.backoffMs)
+      );
+      console.warn(
+        `Galaxy answered ${response.status} for ${new URL(request.url).pathname}, retrying in ${wait} ms`
+      );
+      await sleep(wait);
+    }
   }
 
   async getJobs(params: GalaxyJobsQueryParams = {}): Promise<GalaxyJob[]> {
-    await this.throttle();
     const { data, error } = await this.client.GET('/api/jobs', {
       params: {
         query: {
@@ -118,7 +175,6 @@ export class GalaxyApiClient {
   }
 
   async getJobDetails(jobId: string): Promise<GalaxyJobDetails> {
-    await this.throttle();
     const { data, error } = await this.client.GET('/api/jobs/{job_id}', {
       params: {
         path: { job_id: jobId },
@@ -136,7 +192,6 @@ export class GalaxyApiClient {
   }
 
   async getDatasetMiscInfo(datasetId: string): Promise<string | null> {
-    await this.throttle();
     const { data, error } = await this.client.GET(
       '/api/datasets/{dataset_id}',
       {
@@ -165,7 +220,6 @@ export class GalaxyApiClient {
     historyId: string,
     datasetIds: string[]
   ): Promise<GalaxyDatasetSummary[]> {
-    await this.throttle();
     const { data, error } = await this.client.GET('/api/datasets', {
       params: {
         query: {
@@ -188,7 +242,6 @@ export class GalaxyApiClient {
   }
 
   async getDatasetSummary(datasetId: string): Promise<GalaxyDatasetSummary> {
-    await this.throttle();
     const { data, error } = await this.client.GET(
       '/api/datasets/{dataset_id}',
       {
@@ -213,7 +266,6 @@ export class GalaxyApiClient {
   async getJobDestinationParams(
     jobId: string
   ): Promise<Record<string, unknown>> {
-    await this.throttle();
     const { data, error } = await this.client.GET(
       '/api/jobs/{job_id}/destination_params',
       {

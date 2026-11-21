@@ -152,6 +152,7 @@ export class JobFetcherService {
           result.detailsFetched++;
         } catch (error) {
           result.errors.push({ jobId: job.id, error: errorMessage(error) });
+          await database.recordDetailsFailure(job.id, errorMessage(error));
           console.error(
             `Failed to fetch details for job ${job.id}:`,
             errorMessage(error)
@@ -251,9 +252,8 @@ export class JobFetcherService {
 
   private async retryMissingDetails(now: Date): Promise<JobFetchResult> {
     const result = emptyResult();
-    const jobs = await database.getJobsMissingDetails(
+    const jobs = await database.getJobsWithFailedDetails(
       new Date(now.getTime() - DETAIL_RETRY_MS),
-      config.details.runnerPrefixes,
       DETAIL_RETRY_BATCH
     );
     for (const job of jobs) {
@@ -262,6 +262,7 @@ export class JobFetcherService {
         result.detailsFetched++;
       } catch (error) {
         result.errors.push({ jobId: job.id, error: errorMessage(error) });
+        await database.recordDetailsFailure(job.id, errorMessage(error));
       }
     }
     return result;

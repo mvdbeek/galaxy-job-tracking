@@ -81,22 +81,22 @@ export class DatabaseService {
     return new Map(rows.map((row) => [row.id, row]));
   }
 
-  async getJobsMissingDetails(
+  async recordDetailsFailure(jobId: string, error: string): Promise<void> {
+    await this.prisma.job.update({
+      where: { id: jobId },
+      data: { detailsError: error },
+    });
+  }
+
+  async getJobsWithFailedDetails(
     since: Date,
-    runnerPrefixes: string[],
     limit: number
   ): Promise<Array<{ id: string; state: string }>> {
     return this.prisma.job.findMany({
       where: {
         detailsFetchedAt: null,
+        detailsError: { not: null },
         updatedTime: { gte: since },
-        OR: [
-          { state: 'error' },
-          ...runnerPrefixes.map((prefix) => ({
-            state: 'ok',
-            jobRunnerName: { startsWith: prefix },
-          })),
-        ],
       },
       select: { id: true, state: true },
       orderBy: { updatedTime: 'asc' },
@@ -136,6 +136,7 @@ export class DatabaseService {
           runStartTime: details.runStartTime,
           runEndTime: details.runEndTime,
           detailsFetchedAt: new Date(),
+          detailsError: null,
         },
       }),
       this.prisma.jobMetric.deleteMany({ where: { jobId } }),

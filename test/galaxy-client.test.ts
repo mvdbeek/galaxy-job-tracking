@@ -73,3 +73,69 @@ describe('GalaxyApiClient.getTerminalJobsForTimeRange', () => {
     assert.equal(jobs.length, 1200);
   });
 });
+
+describe('GalaxyApiClient back-off', () => {
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  function refusing(
+    statuses: number[],
+    galaxy = fakeGalaxy([adminJob(1, '2026-11-21T10:30:00')])
+  ): { sentAt: number[] } {
+    const log = { sentAt: [] as number[] };
+    globalThis.fetch = async (input, init): Promise<Response> => {
+      log.sentAt.push(Date.now());
+      const status = statuses.shift();
+      if (status) {
+        return new Response('{"err_msg":"slow down"}', {
+          status,
+          headers: { 'Retry-After': '0' },
+        });
+      }
+      return galaxy.fetch(input, init);
+    };
+    return log;
+  }
+
+  it('waits and retries after a 429 or a 503', async () => {
+    const log = refusing([429, 503]);
+    const client = new GalaxyApiClient({
+      minRequestIntervalMs: 0,
+      backoffMs: 10,
+    });
+
+    const jobs = await client.getJobs({ state: ['ok'] });
+
+    assert.equal(jobs.length, 1);
+    assert.equal(log.sentAt.length, 3);
+    // 10 ms, then 20 ms
+    assert.ok(log.sentAt[2] - log.sentAt[0] >= 25);
+  });
+
+  it('spaces later requests further apart after a 429', async () => {
+    const log = refusing([429]);
+    const client = new GalaxyApiClient({
+      minRequestIntervalMs: 0,
+      backoffMs: 50,
+    });
+
+    await client.getJobs({ state: ['ok'] });
+    await client.getJobs({ state: ['ok'] });
+
+    assert.equal(log.sentAt.length, 3);
+    assert.ok(log.sentAt[2] - log.sentAt[1] >= 40);
+  });
+
+  it('gives up after maxRetries', async () => {
+    const log = refusing([503, 503, 503, 503]);
+    const client = new GalaxyApiClient({
+      minRequestIntervalMs: 0,
+      backoffMs: 1,
+      maxRetries: 2,
+    });
+
+    await assert.rejects(client.getJobs({ state: ['ok'] }), /503|slow down/);
+    assert.equal(log.sentAt.length, 3);
+  });
+});

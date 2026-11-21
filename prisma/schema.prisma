@@ -36,6 +36,10 @@ model Job {
   runStartTime      DateTime?         @map("run_start_time")
   runEndTime        DateTime?         @map("run_end_time")
   detailsFetchedAt  DateTime?         @map("details_fetched_at")
+  // Why the last detail fetch failed; cleared once details are stored. Only
+  // these jobs are retried, so widening the detail scope does not refetch
+  // every older job.
+  detailsError      String?           @map("details_error")
 
   // Relations
   jobErrors        JobError[]

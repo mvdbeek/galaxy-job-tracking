@@ -6,6 +6,7 @@ import { rmSync } from 'node:fs';
 import { PrismaClient } from '@prisma/client';
 import { jobFetcher } from '../src/services/job-fetcher';
 import { database } from '../src/services/database';
+import { config } from '../src/config';
 import type {
   GalaxyJob,
   GalaxyJobDetails,
@@ -55,6 +56,13 @@ const okSlurm: GalaxyJob = {
   job_runner_name: 'slurm',
 };
 
+// Its details request fails once, then works.
+const flaky: GalaxyJob = {
+  ...adminJob(0xd, '2026-11-21T12:30:00.000000', 'error'),
+  exit_code: 2,
+};
+let flakyFailures = 0;
+
 function details(
   job: GalaxyJob,
   start: number,
@@ -99,9 +107,10 @@ const startA = Date.parse('2026-11-21T10:10:00Z') / 1000;
 const detailsById: Record<string, GalaxyJobDetails> = {
   [okPulsar.id]: details(okPulsar, startA, startA + 600, ['ds0a', 'ds0d']),
   [oomPulsar.id]: details(oomPulsar, startA, startA + 60, [oomOutput.id]),
+  [flaky.id]: details(flaky, startA, startA + 60, [oomOutput.id]),
 };
 
-const galaxy = fakeGalaxy([okPulsar, oomPulsar, okSlurm]);
+const galaxy = fakeGalaxy([okPulsar, oomPulsar, okSlurm, flaky]);
 let listingFails = false;
 
 function json(body: unknown): Response {
@@ -134,6 +143,11 @@ setFetchHandler(async (input, init) => {
   );
   if (match) {
     galaxy.requests.push(url);
+    if (match[1] === flaky.id && !match[2] && flakyFailures-- > 0) {
+      return new Response(JSON.stringify({ err_msg: 'busy' }), {
+        status: 500,
+      });
+    }
     const body = match[2]
       ? {
           Runner: 'cyclone_pulsar',
@@ -281,5 +295,32 @@ describe('JobFetcherService.fetchNewJobs', () => {
     }
     const cursor = await database.getLastProcessedTime('job-fetcher');
     assert.equal(cursor?.toISOString(), '2026-11-21T12:08:00.000Z');
+  });
+
+  it('retries failed detail fetches, but not jobs that were out of scope', async () => {
+    // okSlurm was stored without details. Adding its runner to the scope must
+    // not send a backlog of old jobs to Galaxy.
+    config.details.runnerPrefixes.push('slurm');
+    flakyFailures = 1;
+    try {
+      const result = await jobFetcher.fetchNewJobs(
+        new Date('2026-11-21T13:00:00Z')
+      );
+      assert.deepEqual(
+        result.errors.map((e) => e.jobId),
+        [flaky.id]
+      );
+    } finally {
+      config.details.runnerPrefixes.pop();
+    }
+
+    const stored = await prisma.job.findUniqueOrThrow({
+      where: { id: flaky.id },
+    });
+    assert.notEqual(stored.detailsFetchedAt, null);
+    assert.equal(
+      galaxy.requests.some((url) => url.pathname.includes(okSlurm.id)),
+      false
+    );
   });
 });
