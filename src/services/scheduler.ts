@@ -3,6 +3,7 @@ import { jobFetcher } from './job-fetcher';
 import { aggregator } from './aggregator';
 import { database } from './database';
 import { config } from '../config';
+import { pollCronExpression } from '../utils/cron';
 
 export class SchedulerService {
   private isRunning = false;
@@ -46,7 +47,7 @@ export class SchedulerService {
   }
 
   private scheduleJobFetching(): void {
-    const cronExpression = `0 */${config.polling.intervalHours} * * *`;
+    const cronExpression = pollCronExpression(config.polling.intervalMinutes);
 
     cron.schedule(cronExpression, async () => {
       console.log('Running scheduled job fetching...');
@@ -54,7 +55,7 @@ export class SchedulerService {
     });
 
     console.log(
-      `Job fetching scheduled every ${config.polling.intervalHours} hour(s)`
+      `Job fetching scheduled every ${config.polling.intervalMinutes} minute(s)`
     );
   }
 

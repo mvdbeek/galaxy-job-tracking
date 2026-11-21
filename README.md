@@ -34,20 +34,19 @@ A TypeScript application for tracking Galaxy job errors over time, analyzing fai
    Edit `.env` with your configuration:
    ```env
    GALAXY_URL=https://your-galaxy-instance.org
+   # or GALAXY_API_KEY_FILE=/path/to/a/file/holding/the/key
    GALAXY_API_KEY=your_api_key_here
-   DATABASE_URL=postgresql://username:password@localhost:5432/galaxy_job_tracking
+   DATABASE_URL=file:./galaxy-job-tracking.db
    NODE_ENV=production
-   POLL_INTERVAL_HOURS=1
+   POLL_INTERVAL_MINUTES=60
    LOOKBACK_HOURS=1
    ```
 
 3. **Set up the database**:
    ```bash
-   # Create the database
-   createdb galaxy_job_tracking
-   
-   # Run migrations
-   npx prisma db push
+   npx prisma generate
+   # Creates the SQLite file if needed and applies prisma/migrations
+   npm run db:deploy
    ```
 
 4. **Build the application**:
@@ -182,16 +181,17 @@ npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/ty
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
 | `GALAXY_URL` | Galaxy instance URL | `https://usegalaxy.org` |
-| `GALAXY_API_KEY` | Galaxy API key. Use an admin key: runner, handler and `info` are admin-only | Required |
+| `GALAXY_API_KEY` | Galaxy API key. Use an admin key: runner, handler and destination params are admin-only | Required, unless `GALAXY_API_KEY_FILE` is set |
+| `GALAXY_API_KEY_FILE` | File holding the API key; takes precedence over `GALAXY_API_KEY` | unset |
 | `DATABASE_URL` | Must match the provider in `prisma/schema.prisma` (SQLite) | `file:./galaxy-job-tracking.db` |
-| `POLL_INTERVAL_HOURS` | Job fetching interval | `1` |
+| `POLL_INTERVAL_MINUTES` | Job fetching interval; must divide 60, or be whole hours dividing 24 | `60` |
 | `LOOKBACK_HOURS` | How far back the first fetch goes; later fetches continue from the stored cursor | `1` |
 | `FETCH_CHUNK_MINUTES` | The cursor advances after each chunk of this size | `60` |
 | `FETCH_SETTLE_LAG_MINUTES` | Fetch only up to now minus this | `2` |
 | `FETCH_OVERLAP_MINUTES` | Re-read this much before the cursor each run | `5` |
 | `FETCH_PAGE_SIZE` | Jobs per `/api/jobs` request; a full page splits the window | `500` |
 | `GALAXY_MIN_REQUEST_INTERVAL_MS` | Minimum gap between Galaxy API requests | `100` |
-| `DETAIL_RUNNER_PREFIX` | Also fetch details for ok jobs whose runner starts with this, e.g. `cyclone_pulsar` | unset |
+| `DETAIL_RUNNER_PREFIXES` | Comma-separated. Also fetch details and output sizes for ok jobs whose runner starts with one of these, e.g. `cyclone_pulsar` | unset |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |
 
@@ -199,7 +199,7 @@ npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/ty
 
 ### Database Connection Issues
 - Ensure PostgreSQL is running
-- Verify DATABASE_URL format: `postgresql://user:pass@host:port/db`
+- Verify DATABASE_URL format: `file:./galaxy-job-tracking.db`
 - Check database permissions
 
 ### API Authentication Issues  

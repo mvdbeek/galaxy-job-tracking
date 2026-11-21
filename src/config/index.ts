@@ -1,11 +1,27 @@
 import dotenv from 'dotenv';
+import { readFileSync } from 'node:fs';
 
 dotenv.config();
+
+// A key file keeps the key out of the environment, the shell history and .env.
+function readApiKey(): string {
+  const file = process.env.GALAXY_API_KEY_FILE;
+  return file
+    ? readFileSync(file, 'utf8').trim()
+    : process.env.GALAXY_API_KEY || '';
+}
+
+function readList(value: string | undefined): string[] {
+  return (value || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
 
 export const config = {
   galaxy: {
     url: process.env.GALAXY_URL || 'https://usegalaxy.org',
-    apiKey: process.env.GALAXY_API_KEY || '',
+    apiKey: readApiKey(),
     minRequestIntervalMs: parseInt(
       process.env.GALAXY_MIN_REQUEST_INTERVAL_MS || '100',
       10
@@ -20,7 +36,7 @@ export const config = {
     logLevel: process.env.LOG_LEVEL || 'info',
   },
   polling: {
-    intervalHours: parseInt(process.env.POLL_INTERVAL_HOURS || '1', 10),
+    intervalMinutes: parseInt(process.env.POLL_INTERVAL_MINUTES || '60', 10),
     // Only used for the first run, before there is a cursor.
     lookbackHours: parseInt(process.env.LOOKBACK_HOURS || '1', 10),
     chunkMinutes: parseInt(process.env.FETCH_CHUNK_MINUTES || '60', 10),
@@ -29,16 +45,19 @@ export const config = {
     pageSize: parseInt(process.env.FETCH_PAGE_SIZE || '500', 10),
   },
   details: {
-    // Error jobs always get details. ok jobs whose runner starts with this
-    // do too, e.g. cyclone_pulsar during the rollout.
-    runnerPrefix: process.env.DETAIL_RUNNER_PREFIX || null,
+    // Error jobs always get details. ok jobs whose runner starts with one of
+    // these do too, e.g. cyclone_pulsar during the rollout.
+    runnerPrefixes: readList(process.env.DETAIL_RUNNER_PREFIXES),
   },
 };
 
 export function validateConfig(): void {
   const requiredFields = [
     { field: config.galaxy.url, name: 'GALAXY_URL' },
-    { field: config.galaxy.apiKey, name: 'GALAXY_API_KEY' },
+    {
+      field: config.galaxy.apiKey,
+      name: 'GALAXY_API_KEY or GALAXY_API_KEY_FILE',
+    },
     { field: config.database.url, name: 'DATABASE_URL' },
   ];
 

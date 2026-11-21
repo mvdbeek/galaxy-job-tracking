@@ -73,7 +73,7 @@ export class DatabaseService {
 
   async getJobsMissingDetails(
     since: Date,
-    runnerPrefix: string | null,
+    runnerPrefixes: string[],
     limit: number
   ): Promise<Array<{ id: string; state: string }>> {
     return this.prisma.job.findMany({
@@ -82,9 +82,10 @@ export class DatabaseService {
         updatedTime: { gte: since },
         OR: [
           { state: 'error' },
-          ...(runnerPrefix
-            ? [{ state: 'ok', jobRunnerName: { startsWith: runnerPrefix } }]
-            : []),
+          ...runnerPrefixes.map((prefix) => ({
+            state: 'ok',
+            jobRunnerName: { startsWith: prefix },
+          })),
         ],
       },
       select: { id: true, state: true },

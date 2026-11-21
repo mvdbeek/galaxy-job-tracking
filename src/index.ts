@@ -185,12 +185,14 @@ Examples:
 
 Environment Variables:
   GALAXY_URL                     Galaxy instance URL (required)
-  GALAXY_API_KEY                 Galaxy API key (required)
+  GALAXY_API_KEY                 Galaxy admin API key
+  GALAXY_API_KEY_FILE            File holding the key, instead of GALAXY_API_KEY
   DATABASE_URL                   SQLite URL, e.g. file:./galaxy-job-tracking.db
-  POLL_INTERVAL_HOURS           Job polling interval in hours (default: 1)
+  POLL_INTERVAL_MINUTES         Job polling interval in minutes (default: 60)
   LOOKBACK_HOURS                How far back the first fetch goes (default: 1)
   FETCH_CHUNK_MINUTES           Cursor advances after each chunk (default: 60)
-  DETAIL_RUNNER_PREFIX          Also fetch details for ok jobs on these runners
+  DETAIL_RUNNER_PREFIXES        Comma-separated; also fetch details (and output
+                                sizes) for ok jobs on these runners
 `);
 }
 

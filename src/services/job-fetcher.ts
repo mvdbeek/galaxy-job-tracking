@@ -58,12 +58,13 @@ export class JobFetcherService {
   private inDetailScope(
     job: Pick<GalaxyJob, 'state' | 'job_runner_name'>
   ): boolean {
-    const prefix = config.details.runnerPrefix;
+    const runner = job.job_runner_name ?? '';
     return (
       job.state === 'error' ||
-      (prefix !== null &&
-        job.state === 'ok' &&
-        (job.job_runner_name ?? '').startsWith(prefix))
+      (job.state === 'ok' &&
+        config.details.runnerPrefixes.some((prefix) =>
+          runner.startsWith(prefix)
+        ))
     );
   }
 
@@ -203,7 +204,7 @@ export class JobFetcherService {
     const result = emptyResult();
     const jobs = await database.getJobsMissingDetails(
       new Date(now.getTime() - DETAIL_RETRY_MS),
-      config.details.runnerPrefix,
+      config.details.runnerPrefixes,
       DETAIL_RETRY_BATCH
     );
     for (const job of jobs) {

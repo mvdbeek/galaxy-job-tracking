@@ -17,7 +17,7 @@ Object.assign(process.env, {
   FETCH_SETTLE_LAG_MINUTES: '2',
   FETCH_OVERLAP_MINUTES: '5',
   FETCH_PAGE_SIZE: '500',
-  DETAIL_RUNNER_PREFIX: 'cyclone_pulsar',
+  DETAIL_RUNNER_PREFIXES: 'cyclone_pulsar',
 });
 
 let handler: typeof fetch = async () => new Response('{}', { status: 500 });

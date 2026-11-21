@@ -120,14 +120,11 @@ function detailRequests(): number {
 
 describe('JobFetcherService.fetchNewJobs', () => {
   before(async () => {
-    execFileSync(
-      'node_modules/.bin/prisma',
-      ['db', 'push', '--skip-generate'],
-      {
-        env: process.env,
-        stdio: 'ignore',
-      }
-    );
+    // The migrations, not db push, so they are what gets tested.
+    execFileSync('node_modules/.bin/prisma', ['migrate', 'deploy'], {
+      env: process.env,
+      stdio: 'ignore',
+    });
     await database.connect();
   });
 
