@@ -4,7 +4,8 @@ import { categorizeError } from '../src/services/error-classifier';
 import type { GalaxyJobDetails } from '../src/services/galaxy-client';
 
 // Shaped like GET /api/jobs/{job_id}?full=true for an admin
-// (ShowFullJobResponse in src/types/galaxy-api.ts).
+// (ShowFullJobResponse in src/types/galaxy-api.ts). `info` is not in that
+// response; the fetcher fills it from the first output's misc_info.
 function errorJob(overrides: Partial<GalaxyJobDetails>): GalaxyJobDetails {
   return {
     id: 'f2db41e1fa331b3e',
@@ -144,6 +145,49 @@ describe('categorizeError', () => {
         ],
       });
       assert.equal(categorizeError(job), 'exit_code_1');
+    });
+  });
+
+  describe('messages seen on test.galaxyproject.org', () => {
+    it('recognises the Pulsar runner remote failure', () => {
+      // FAILED_REMOTE_ERROR, lib/galaxy/jobs/runners/pulsar.py
+      const job = errorJob({
+        exit_code: 0,
+        info: 'Remote job server indicated a problem running or monitoring this job.',
+      });
+      assert.equal(categorizeError(job), 'pulsar_remote_error');
+    });
+
+    it('recognises a missing tool_files script', () => {
+      const job = errorJob({
+        exit_code: 2,
+        info: "python: can't open file '/corral4/test/pulsar_jobs/1542814/tool_files/gops_intersect.py': [Errno 2] No such file or directory",
+      });
+      assert.equal(categorizeError(job), 'tool_files_missing');
+    });
+
+    it('recognises the Pulsar output collection failure', () => {
+      // lib/galaxy/jobs/runners/pulsar.py, ok exit code but outputs not staged back
+      const job = errorJob({
+        exit_code: 0,
+        info: 'Failed to find or download one or more job outputs from remote server.',
+      });
+      assert.equal(categorizeError(job), 'pulsar_output_collection_error');
+    });
+
+    it('recognises B5 as Galaxy 26.2 words it', () => {
+      const job = errorJob({
+        info: "Error occurred while building command line for tool 'toolshed.g2.bx.psu.edu/repos/iuc/mothur_remove_seqs/mothur_remove_seqs/1.39.5.0'",
+      });
+      assert.equal(categorizeError(job), 'command_line_build_error');
+    });
+
+    it('recognises the Slurm runner walltime message', () => {
+      const job = errorJob({
+        job_runner_name: 'slurm',
+        info: 'This job was terminated because it ran longer than the maximum allowed job run time.\nPlease click the bug icon to report this problem if you need help.',
+      });
+      assert.equal(categorizeError(job), 'timeout_error');
     });
   });
 

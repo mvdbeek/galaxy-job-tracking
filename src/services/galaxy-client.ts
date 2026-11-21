@@ -2,6 +2,7 @@ import createClient from 'openapi-fetch';
 import type { paths } from '../types/galaxy-api';
 import { config } from '../config';
 import { collectJobsInWindow, type TimeWindow } from './job-windows';
+import { formatGalaxyDateTime } from '../utils/galaxy-time';
 
 export type GalaxyJobsQueryParams = NonNullable<
   paths['/api/jobs']['get']['parameters']['query']
@@ -22,8 +23,9 @@ export interface GalaxyJob {
   user_id?: string | null;
   command_line?: string | null;
   exit_code?: number | null;
+  // Job.to_dict adds traceback (and info, for view=admin_job_list), but the
+  // JobSummary response model drops both, so 26.2 never returns them.
   traceback?: string | null;
-  info?: string | null;
   handler?: string | null;
   job_runner_name?: string | null;
   external_id?: string | null;
@@ -40,6 +42,10 @@ export interface GalaxyJobMetric {
 }
 
 export interface GalaxyJobDetails extends GalaxyJob {
+  // Not in the response. Galaxy copies job.info to the outputs when a job
+  // fails, and the fetcher reads it back from the first output's misc_info.
+  info?: string | null;
+  outputs?: Record<string, { id: string; src: string }> | null;
   job_stderr?: string | null;
   job_stdout?: string | null;
   tool_stderr?: string | null;
@@ -117,6 +123,27 @@ export class GalaxyApiClient {
     return data as GalaxyJobDetails;
   }
 
+  async getDatasetMiscInfo(datasetId: string): Promise<string | null> {
+    await this.throttle();
+    const { data, error } = await this.client.GET(
+      '/api/datasets/{dataset_id}',
+      {
+        params: {
+          path: { dataset_id: datasetId },
+          query: { keys: 'misc_info' },
+        },
+      }
+    );
+
+    if (error) {
+      throw new Error(
+        `Failed to fetch dataset ${datasetId}: ${JSON.stringify(error)}`
+      );
+    }
+
+    return (data as { misc_info?: string | null }).misc_info ?? null;
+  }
+
   // Admin only. Runner, runner job id and handler, plus the destination's
   // params; the destination id itself is not exposed by Galaxy 26.2.
   async getJobDestinationParams(
@@ -154,10 +181,9 @@ export class GalaxyApiClient {
       (window: TimeWindow, limit: number, offset: number) =>
         this.getJobs({
           state: TERMINAL_STATES,
-          view: 'admin_job_list',
           order_by: 'update_time',
-          date_range_min: window.start.toISOString(),
-          date_range_max: window.end.toISOString(),
+          date_range_min: formatGalaxyDateTime(window.start),
+          date_range_max: formatGalaxyDateTime(window.end),
           limit,
           offset,
         }),

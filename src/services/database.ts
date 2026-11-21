@@ -27,7 +27,6 @@ export class DatabaseService {
           updatedTime: parseGalaxyDateTime(job.update_time),
           exitCode: job.exit_code ?? null,
           traceback: job.traceback ?? null,
-          info: job.info ?? null,
           commandLine: job.command_line ?? null,
           handler: job.handler ?? null,
           jobRunnerName: job.job_runner_name ?? null,
@@ -76,7 +75,7 @@ export class DatabaseService {
     since: Date,
     runnerPrefix: string | null,
     limit: number
-  ): Promise<Array<{ id: string; state: string; info: string | null }>> {
+  ): Promise<Array<{ id: string; state: string }>> {
     return this.prisma.job.findMany({
       where: {
         detailsFetchedAt: null,
@@ -88,7 +87,7 @@ export class DatabaseService {
             : []),
         ],
       },
-      select: { id: true, state: true, info: true },
+      select: { id: true, state: true },
       orderBy: { updatedTime: 'asc' },
       take: limit,
     });
@@ -101,6 +100,7 @@ export class DatabaseService {
   async storeJobDetails(
     jobId: string,
     details: {
+      info: string | null;
       destinationParams: Record<string, unknown> | null;
       runStartTime: Date | null;
       runEndTime: Date | null;
@@ -117,6 +117,7 @@ export class DatabaseService {
       this.prisma.job.update({
         where: { id: jobId },
         data: {
+          info: details.info,
           destinationParams: details.destinationParams
             ? JSON.stringify(details.destinationParams)
             : null,

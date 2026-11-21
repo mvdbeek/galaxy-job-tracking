@@ -2,8 +2,14 @@ import type { GalaxyJob } from '../../src/services/galaxy-client';
 
 // Hand-written stand-in for GET /api/jobs on Galaxy release_26.2, following
 // JobManager.index_query in lib/galaxy/managers/jobs.py: filter on state and
-// on update_time (inclusive at both ends, the bound's timezone converted to
-// naive UTC), order by update_time descending, then offset and limit.
+// on update_time (inclusive at both ends), order by update_time descending,
+// then offset and limit.
+//
+// Bounds with a zone (Z, +00:00) reach the SQL unconverted: the route's
+// `datetime | date` annotation and JobIndexPayload.model_construct skip the
+// OffsetNaiveDatetime validator. Postgres then reads the naive UTC column in
+// the session time zone. test.galaxyproject.org behaves as UTC-6 (measured
+// 2026-11-21), so that is the default here.
 
 const MICROS = /\.(\d{1,6})$/;
 
@@ -13,9 +19,16 @@ function naiveUtcKey(value: string): string {
   return `${base}.${fraction.padEnd(6, '0')}`;
 }
 
-function boundKey(value: string): string {
-  // The client sends Date.toISOString() values, always in UTC.
-  return naiveUtcKey(new Date(value).toISOString());
+const HAS_ZONE = /(Z|[+-]\d{2}:?\d{2})$/i;
+
+function boundKey(value: string, sessionUtcOffsetHours: number): string {
+  if (!HAS_ZONE.test(value)) {
+    return naiveUtcKey(value);
+  }
+  const shifted = new Date(
+    new Date(value).getTime() + sessionUtcOffsetHours * 60 * 60 * 1000
+  );
+  return naiveUtcKey(shifted.toISOString());
 }
 
 export function adminJob(
@@ -39,8 +52,6 @@ export function adminJob(
     job_runner_name: 'cyclone_pulsar',
     external_id: String(id),
     command_line: 'cat input > output',
-    traceback: null,
-    info: null,
   };
 }
 
@@ -50,7 +61,10 @@ export interface FakeGalaxy {
   fetch: typeof fetch;
 }
 
-export function fakeGalaxy(jobs: GalaxyJob[]): FakeGalaxy {
+export function fakeGalaxy(
+  jobs: GalaxyJob[],
+  { sessionUtcOffsetHours = -6 } = {}
+): FakeGalaxy {
   const fake: FakeGalaxy = {
     jobs,
     requests: [],
@@ -71,8 +85,16 @@ export function fakeGalaxy(jobs: GalaxyJob[]): FakeGalaxy {
 
       const page = fake.jobs
         .filter((job) => states.length === 0 || states.includes(job.state))
-        .filter((job) => !min || naiveUtcKey(job.update_time) >= boundKey(min))
-        .filter((job) => !max || naiveUtcKey(job.update_time) <= boundKey(max))
+        .filter(
+          (job) =>
+            !min ||
+            naiveUtcKey(job.update_time) >= boundKey(min, sessionUtcOffsetHours)
+        )
+        .filter(
+          (job) =>
+            !max ||
+            naiveUtcKey(job.update_time) <= boundKey(max, sessionUtcOffsetHours)
+        )
         .sort((a, b) =>
           naiveUtcKey(b.update_time).localeCompare(naiveUtcKey(a.update_time))
         )

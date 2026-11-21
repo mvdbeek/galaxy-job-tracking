@@ -1,6 +1,7 @@
 import {
   galaxyClient,
   type GalaxyJob,
+  type GalaxyJobDetails,
   type GalaxyJobMetric,
 } from './galaxy-client';
 import { database } from './database';
@@ -157,13 +158,13 @@ export class JobFetcherService {
     return result;
   }
 
-  // job.info is only in the admin job list, not in the job details.
   private async fetchJobDetails(
-    job: Pick<GalaxyJob, 'id' | 'state' | 'info'>
+    job: Pick<GalaxyJob, 'id' | 'state'>
   ): Promise<void> {
+    const response = await galaxyClient.getJobDetails(job.id);
     const details = {
-      ...(await galaxyClient.getJobDetails(job.id)),
-      info: job.info,
+      ...response,
+      info: job.state === 'error' ? await this.failureMessage(response) : null,
     };
     const destinationParams = await galaxyClient.getJobDestinationParams(
       job.id
@@ -171,6 +172,7 @@ export class JobFetcherService {
     const metrics = details.job_metrics ?? [];
 
     await database.storeJobDetails(job.id, {
+      info: details.info,
       destinationParams,
       runStartTime: epochMetric(metrics, 'start_epoch'),
       runEndTime: epochMetric(metrics, 'end_epoch'),
@@ -185,6 +187,16 @@ export class JobFetcherService {
             }
           : null,
     });
+  }
+
+  // No job endpoint returns job.info; a failed job's outputs carry it.
+  private async failureMessage(
+    details: GalaxyJobDetails
+  ): Promise<string | null> {
+    const output = Object.values(details.outputs ?? {}).find(
+      (o) => o.src === 'hda'
+    );
+    return output ? galaxyClient.getDatasetMiscInfo(output.id) : null;
   }
 
   private async retryMissingDetails(now: Date): Promise<JobFetchResult> {

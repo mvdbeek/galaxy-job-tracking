@@ -19,18 +19,29 @@ const okPulsar: GalaxyJob = {
 const oomPulsar: GalaxyJob = {
   ...adminJob(0xb, '2026-11-21T11:58:00.000000', 'error'),
   exit_code: null,
-  info: 'This job was terminated because it used more memory than it was allocated.',
+};
+// Galaxy copies job.info to the outputs' info when a job fails; the API only
+// exposes it there, as misc_info.
+const oomOutput = {
+  id: 'ds0b',
+  misc_info:
+    'This job was terminated because it used more memory than it was allocated.',
+  state: 'error',
 };
 const okSlurm: GalaxyJob = {
   ...adminJob(0xc, '2026-11-21T11:00:00.000000'),
   job_runner_name: 'slurm',
 };
 
-function details(job: GalaxyJob, start: number, end: number): GalaxyJobDetails {
-  // GET /api/jobs/{id}?full=true has no info field.
+function details(
+  job: GalaxyJob,
+  start: number,
+  end: number,
+  outputId: string
+): GalaxyJobDetails {
   return {
     ...job,
-    info: undefined,
+    outputs: { out_file1: { id: outputId, src: 'hda' } },
     job_stderr: '',
     tool_stderr: '',
     job_messages: [],
@@ -62,8 +73,8 @@ function details(job: GalaxyJob, start: number, end: number): GalaxyJobDetails {
 
 const startA = Date.parse('2026-11-21T10:10:00Z') / 1000;
 const detailsById: Record<string, GalaxyJobDetails> = {
-  [okPulsar.id]: details(okPulsar, startA, startA + 600),
-  [oomPulsar.id]: details(oomPulsar, startA, startA + 60),
+  [okPulsar.id]: details(okPulsar, startA, startA + 600, 'ds0a'),
+  [oomPulsar.id]: details(oomPulsar, startA, startA + 60, oomOutput.id),
 };
 
 const galaxy = fakeGalaxy([okPulsar, oomPulsar, okSlurm]);
@@ -71,6 +82,13 @@ let listingFails = false;
 
 setFetchHandler(async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : input.toString());
+  if (url.pathname === `/api/datasets/${oomOutput.id}`) {
+    galaxy.requests.push(url);
+    return new Response(JSON.stringify(oomOutput), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
   const match = url.pathname.match(
     /^\/api\/jobs\/([^/]+)(\/destination_params)?$/
   );
@@ -128,8 +146,9 @@ describe('JobFetcherService.fetchNewJobs', () => {
     assert.equal(result.totalJobsFetched, 4);
     assert.equal(await prisma.job.count(), 3);
     assert.deepEqual(result.errors, []);
-    // details and destination_params for the two cyclone_pulsar jobs only
-    assert.equal(detailRequests(), 4);
+    // details and destination_params for the two cyclone_pulsar jobs, and
+    // the error job's output for its failure message
+    assert.equal(detailRequests(), 5);
 
     const a = await prisma.job.findUniqueOrThrow({
       where: { id: okPulsar.id },
@@ -145,7 +164,11 @@ describe('JobFetcherService.fetchNewJobs', () => {
     assert.equal(c.jobRunnerName, 'slurm');
     assert.equal(c.detailsFetchedAt, null);
 
-    // info only comes from the job list, and the category depends on it
+    // the category depends on the message from the output's misc_info
+    const job = await prisma.job.findUniqueOrThrow({
+      where: { id: oomPulsar.id },
+    });
+    assert.equal(job.info, oomOutput.misc_info);
     const error = await prisma.jobError.findUniqueOrThrow({
       where: { jobId: oomPulsar.id },
     });

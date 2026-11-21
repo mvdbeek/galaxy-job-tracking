@@ -4,7 +4,10 @@ import type { GalaxyJobDetails } from './galaxy-client';
 export type ErrorCategory =
   | 'command_line_build_error'
   | 'tool_files_permission_denied'
+  | 'tool_files_missing'
   | 'memory_limit_reached'
+  | 'pulsar_remote_error'
+  | 'pulsar_output_collection_error'
   | 'timeout_error'
   | 'permission_error'
   | 'file_not_found'
@@ -12,13 +15,18 @@ export type ErrorCategory =
   | 'job_message_error'
   | 'unknown_error';
 
-// B5. Wording from the rollout plan; not found in Galaxy 26.2 or Pulsar, so
-// match loosely.
+// B5. lib/galaxy/tools/evaluation.py:167-170 on release_26.2, followed by the
+// tool id and sometimes the expression error.
 const COMMAND_LINE_BUILD_ERROR = /error occurred while building command line/i;
 
 // B3. A tool script under tool_files that the job user cannot read or execute.
 const TOOL_FILES_PERMISSION_DENIED =
   /tool_files\/[^\n]*permission denied|permission denied[^\n]*tool_files\//i;
+
+// A tool script under tool_files that was not staged to the Pulsar job
+// directory (seen on test.galaxyproject.org, 2026-11-20).
+const TOOL_FILES_MISSING =
+  /tool_files\/[^\n]*no such file|no such file[^\n]*tool_files\//i;
 
 const OUT_OF_MEMORY = [
   // lib/galaxy/jobs/runners/slurm.py OUT_OF_MEMORY_MSG and PROBABLY_OUT_OF_MEMORY_MSG
@@ -29,6 +37,19 @@ const OUT_OF_MEMORY = [
   /out of memory/i,
   /\bMemoryError\b/,
 ];
+
+// FAILED_REMOTE_ERROR in lib/galaxy/jobs/runners/pulsar.py: the Pulsar runner's
+// generic failure, which is also how an OOM kill shows before Galaxy #24804.
+const PULSAR_REMOTE_ERROR =
+  /remote job server indicated a problem running or monitoring this job/i;
+
+// lib/galaxy/jobs/runners/pulsar.py: the tool ran, but its outputs could not
+// be staged back.
+const PULSAR_OUTPUT_COLLECTION_ERROR =
+  /failed to find or download one or more job outputs from remote server/i;
+
+// lib/galaxy/jobs/runners/slurm.py and the job wrapper's own runtime limit
+const WALLTIME = /maximum allowed (job run|execution) time/i;
 
 const OOM_KILL_METRICS = new Set([
   'memory.events.oom_kill',
@@ -70,6 +91,10 @@ export function categorizeError(job: GalaxyJobDetails): ErrorCategory {
     return 'tool_files_permission_denied';
   }
 
+  if (TOOL_FILES_MISSING.test(text)) {
+    return 'tool_files_missing';
+  }
+
   if (
     OUT_OF_MEMORY.some((pattern) => pattern.test(text)) ||
     hasOomKillMetric(job)
@@ -77,7 +102,19 @@ export function categorizeError(job: GalaxyJobDetails): ErrorCategory {
     return 'memory_limit_reached';
   }
 
-  if (text.includes('TimeoutError') || text.includes('timeout')) {
+  if (PULSAR_REMOTE_ERROR.test(text)) {
+    return 'pulsar_remote_error';
+  }
+
+  if (PULSAR_OUTPUT_COLLECTION_ERROR.test(text)) {
+    return 'pulsar_output_collection_error';
+  }
+
+  if (
+    WALLTIME.test(text) ||
+    text.includes('TimeoutError') ||
+    text.includes('timeout')
+  ) {
     return 'timeout_error';
   }
 
