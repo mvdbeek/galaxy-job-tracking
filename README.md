@@ -232,6 +232,7 @@ time, and the cursor survives restarts.
 | `FETCH_OVERLAP_MINUTES` | Re-read this much before the cursor each run | `5` |
 | `FETCH_PAGE_SIZE` | Jobs per `/api/jobs` request; a full page splits the window | `500` |
 | `GALAXY_MIN_REQUEST_INTERVAL_MS` | Minimum gap between Galaxy API requests | `100` |
+| `GALAXY_REQUEST_TIMEOUT_MS` | Aborts and retries a Galaxy request that has not been answered by then | `60000` |
 | `DETAIL_RUNNER_PREFIXES` | Comma-separated. Also fetch details and output sizes for ok jobs whose runner starts with one of these, e.g. `cyclone_pulsar` | unset |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |

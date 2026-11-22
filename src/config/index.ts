@@ -26,6 +26,10 @@ export const config = {
       process.env.GALAXY_MIN_REQUEST_INTERVAL_MS || '100',
       10
     ),
+    requestTimeoutMs: parseInt(
+      process.env.GALAXY_REQUEST_TIMEOUT_MS || '60000',
+      10
+    ),
   },
   database: {
     // Must match the provider in prisma/schema.prisma.

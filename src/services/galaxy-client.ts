@@ -76,11 +76,22 @@ export interface GalaxyApiClientOptions {
   // First wait after a refused request; doubles on each retry.
   backoffMs?: number;
   maxRetries?: number;
+  // Aborts a request Galaxy has not answered by then, and retries it.
+  requestTimeoutMs?: number;
 }
 
 // Galaxy or its proxy is overloaded or restarting: wait, then try again.
 const RETRY_STATUSES = new Set([429, 502, 503, 504]);
 const MAX_WAIT_MS = 5 * 60 * 1000;
+
+// No response at all: fetch rejects with a TypeError when the connection
+// fails or is reset, and with a TimeoutError when the timeout aborts it.
+function isRetryableError(error: unknown): boolean {
+  return (
+    error instanceof TypeError ||
+    (error instanceof Error && error.name === 'TimeoutError')
+  );
+}
 
 function retryAfterMs(response: Response): number {
   const seconds = Number(response.headers.get('Retry-After'));
@@ -98,6 +109,7 @@ export class GalaxyApiClient {
   private requestIntervalMs: number;
   private backoffMs: number;
   private maxRetries: number;
+  private requestTimeoutMs: number;
   private nextRequestAt = 0;
 
   constructor(options: GalaxyApiClientOptions = {}) {
@@ -113,6 +125,8 @@ export class GalaxyApiClient {
     this.requestIntervalMs = this.minRequestIntervalMs;
     this.backoffMs = options.backoffMs ?? 1000;
     this.maxRetries = options.maxRetries ?? 5;
+    this.requestTimeoutMs =
+      options.requestTimeoutMs ?? config.galaxy.requestTimeoutMs;
   }
 
   // Spaces requests out so a backlog of detail calls cannot hammer Galaxy.
@@ -125,14 +139,26 @@ export class GalaxyApiClient {
   }
 
   /**
-   * Sends every request. A 429 or a 502-504 is retried after Retry-After or
-   * an exponential back-off, and every later request is spaced at least as
-   * far apart as that first wait, decaying back over the next requests.
+   * Sends every request. A 429 or a 502-504, a failed connection and a
+   * request that times out are retried after Retry-After or an exponential
+   * back-off, and every later request is spaced at least as far apart as
+   * that first wait, decaying back over the next requests.
    */
   private async send(request: Request): Promise<Response> {
     for (let attempt = 0; ; attempt++) {
       await this.throttle();
-      const response = await globalThis.fetch(request.clone());
+      let response: Response;
+      try {
+        response = await globalThis.fetch(request.clone(), {
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        });
+      } catch (error) {
+        if (!isRetryableError(error) || attempt >= this.maxRetries) {
+          throw error;
+        }
+        await this.backOff(request, attempt, 0, (error as Error).message);
+        continue;
+      }
       if (!RETRY_STATUSES.has(response.status) || attempt >= this.maxRetries) {
         if (response.ok) {
           this.requestIntervalMs = Math.max(
@@ -143,19 +169,33 @@ export class GalaxyApiClient {
         return response;
       }
       await response.body?.cancel();
-      const wait = Math.min(
-        MAX_WAIT_MS,
-        Math.max(retryAfterMs(response), this.backoffMs * 2 ** attempt)
+      await this.backOff(
+        request,
+        attempt,
+        retryAfterMs(response),
+        `Galaxy answered ${response.status}`
       );
-      this.requestIntervalMs = Math.max(
-        this.requestIntervalMs,
-        Math.min(wait, this.backoffMs)
-      );
-      console.warn(
-        `Galaxy answered ${response.status} for ${new URL(request.url).pathname}, retrying in ${wait} ms`
-      );
-      await sleep(wait);
     }
+  }
+
+  private async backOff(
+    request: Request,
+    attempt: number,
+    retryAfter: number,
+    reason: string
+  ): Promise<void> {
+    const wait = Math.min(
+      MAX_WAIT_MS,
+      Math.max(retryAfter, this.backoffMs * 2 ** attempt)
+    );
+    this.requestIntervalMs = Math.max(
+      this.requestIntervalMs,
+      Math.min(wait, this.backoffMs)
+    );
+    console.warn(
+      `${reason} for ${new URL(request.url).pathname}, retrying in ${wait} ms`
+    );
+    await sleep(wait);
   }
 
   async getJobs(params: GalaxyJobsQueryParams = {}): Promise<GalaxyJob[]> {

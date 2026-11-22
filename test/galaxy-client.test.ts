@@ -138,4 +138,71 @@ describe('GalaxyApiClient back-off', () => {
     await assert.rejects(client.getJobs({ state: ['ok'] }), /503|slow down/);
     assert.equal(log.sentAt.length, 3);
   });
+
+  // Failures that never produce a response: a reset connection, and a
+  // request that hangs until the client's timeout aborts it.
+  function failing(
+    failures: Array<'reset' | 'hang'>,
+    galaxy = fakeGalaxy([adminJob(1, '2026-11-21T10:30:00')])
+  ): { sentAt: number[] } {
+    const log = { sentAt: [] as number[] };
+    globalThis.fetch = async (input, init): Promise<Response> => {
+      log.sentAt.push(Date.now());
+      const failure = failures.shift();
+      if (failure === 'reset') {
+        throw new TypeError('fetch failed');
+      }
+      if (failure === 'hang') {
+        const signal = init?.signal ?? (input as Request).signal;
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason));
+        });
+      }
+      return galaxy.fetch(input, init);
+    };
+    return log;
+  }
+
+  it('retries after a reset connection', async () => {
+    const log = failing(['reset']);
+    const client = new GalaxyApiClient({
+      minRequestIntervalMs: 0,
+      backoffMs: 1,
+    });
+
+    const jobs = await client.getJobs({ state: ['ok'] });
+
+    assert.equal(jobs.length, 1);
+    assert.equal(log.sentAt.length, 2);
+  });
+
+  it('times out a hanging request and retries it', async () => {
+    const log = failing(['hang']);
+    const client = new GalaxyApiClient({
+      minRequestIntervalMs: 0,
+      backoffMs: 1,
+      requestTimeoutMs: 50,
+    });
+
+    const jobs = await client.getJobs({ state: ['ok'] });
+
+    assert.equal(jobs.length, 1);
+    assert.equal(log.sentAt.length, 2);
+    assert.ok(log.sentAt[1] - log.sentAt[0] >= 45);
+  });
+
+  it('gives up on a request that keeps hanging', async () => {
+    const log = failing(['hang', 'hang', 'hang']);
+    const client = new GalaxyApiClient({
+      minRequestIntervalMs: 0,
+      backoffMs: 1,
+      maxRetries: 1,
+      requestTimeoutMs: 20,
+    });
+
+    await assert.rejects(client.getJobs({ state: ['ok'] }), {
+      name: 'TimeoutError',
+    });
+    assert.equal(log.sentAt.length, 2);
+  });
 });
