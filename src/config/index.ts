@@ -52,6 +52,8 @@ export const config = {
     // Error jobs always get details. ok jobs whose runner starts with one of
     // these do too, e.g. cyclone_pulsar during the rollout.
     runnerPrefixes: readList(process.env.DETAIL_RUNNER_PREFIXES),
+    // Outputs sized per ok job, one request each.
+    maxOutputs: parseInt(process.env.DETAIL_MAX_OUTPUTS || '20', 10),
   },
 };
 

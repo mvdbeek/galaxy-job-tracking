@@ -251,36 +251,8 @@ export class GalaxyApiClient {
     return (data as { misc_info?: string | null }).misc_info ?? null;
   }
 
-  /**
-   * Sizes of the given datasets in one history. With a history_id the
-   * datasets API does not restrict results to the caller's own histories,
-   * so this works for any user's job with an admin key.
-   */
-  async getDatasetSummaries(
-    historyId: string,
-    datasetIds: string[]
-  ): Promise<GalaxyDatasetSummary[]> {
-    const { data, error } = await this.client.GET('/api/datasets', {
-      params: {
-        query: {
-          history_id: historyId,
-          q: ['type_id-in'],
-          qv: [datasetIds.map((id) => `dataset-${id}`).join(',')],
-          keys: DATASET_SUMMARY_KEYS,
-          limit: datasetIds.length,
-        },
-      },
-    });
-
-    if (error) {
-      throw new Error(
-        `Failed to fetch datasets in history ${historyId}: ${JSON.stringify(error)}`
-      );
-    }
-
-    return data as GalaxyDatasetSummary[];
-  }
-
+  // A primary key lookup. Not the datasets index filtered by type_id: Galaxy
+  // cannot use an index for that filter and scans the whole history, twice.
   async getDatasetSummary(datasetId: string): Promise<GalaxyDatasetSummary> {
     const { data, error } = await this.client.GET(
       '/api/datasets/{dataset_id}',

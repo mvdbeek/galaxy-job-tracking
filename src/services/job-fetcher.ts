@@ -1,6 +1,5 @@
 import {
   galaxyClient,
-  type GalaxyDatasetSummary,
   type GalaxyJob,
   type GalaxyJobDetails,
   type GalaxyJobMetric,
@@ -18,9 +17,8 @@ const BATCH_SIZE = 500;
 // Jobs whose details failed to load are retried for this long.
 const DETAIL_RETRY_MS = 7 * 24 * 60 * MINUTE;
 const DETAIL_RETRY_BATCH = 200;
-// Output ids per datasets request, which keeps the URL short for jobs that
-// discover many datasets.
-const OUTPUT_BATCH = 100;
+// Galaxy names datasets discovered at runtime after the declared output.
+const DISCOVERED_OUTPUT_PREFIX = '__new_primary_file_';
 
 export interface JobFetchResult {
   totalJobsFetched: number;
@@ -56,6 +54,25 @@ function epochMetric(metrics: GalaxyJobMetric[], name: string): Date | null {
   const metric = metrics.find((m) => m.plugin === 'core' && m.name === name);
   const seconds = metric ? Number(metric.raw_value) : NaN;
   return isNaN(seconds) ? null : new Date(seconds * 1000);
+}
+
+// Dataset id to output name, declared outputs before discovered ones, so a
+// capped job still sizes the outputs its tool declares.
+function datasetOutputs(details: GalaxyJobDetails): Map<string, string> {
+  const outputs = Object.entries(details.outputs ?? {})
+    .filter(([, output]) => output.src === 'hda')
+    .sort(
+      ([a], [b]) =>
+        Number(a.startsWith(DISCOVERED_OUTPUT_PREFIX)) -
+        Number(b.startsWith(DISCOVERED_OUTPUT_PREFIX))
+    );
+  const names = new Map<string, string>();
+  for (const [name, output] of outputs) {
+    if (!names.has(output.id)) {
+      names.set(output.id, name);
+    }
+  }
+  return names;
 }
 
 export class JobFetcherService {
@@ -176,7 +193,8 @@ export class JobFetcherService {
       job.id
     );
     const metrics = details.job_metrics ?? [];
-    const outputs = job.state === 'ok' ? await this.outputSizes(details) : [];
+    const outputIds = datasetOutputs(details);
+    const outputs = job.state === 'ok' ? await this.outputSizes(outputIds) : [];
 
     await database.storeJobDetails(job.id, {
       info: details.info,
@@ -184,6 +202,7 @@ export class JobFetcherService {
       runStartTime: epochMetric(metrics, 'start_epoch'),
       runEndTime: epochMetric(metrics, 'end_epoch'),
       metrics,
+      outputCount: outputIds.size,
       outputs,
       error:
         job.state === 'error'
@@ -208,38 +227,21 @@ export class JobFetcherService {
   }
 
   /**
-   * Sizes of an ok job's output datasets, for the 0-byte-output check. One
-   * request per job, plus one per output the job's history does not hold.
+   * Sizes of an ok job's output datasets, for the 0-byte-output check: one
+   * request per output, for at most config.details.maxOutputs of them.
    */
   private async outputSizes(
-    details: GalaxyJobDetails
+    outputIds: Map<string, string>
   ): Promise<JobOutputRecord[]> {
-    const names = new Map<string, string>();
-    for (const [name, output] of Object.entries(details.outputs ?? {})) {
-      if (output.src === 'hda' && !names.has(output.id)) {
-        names.set(output.id, name);
-      }
-    }
-    const ids = Array.from(names.keys());
-
-    const found = new Map<string, GalaxyDatasetSummary>();
-    if (details.history_id) {
-      for (let i = 0; i < ids.length; i += OUTPUT_BATCH) {
-        const summaries = await galaxyClient.getDatasetSummaries(
-          details.history_id,
-          ids.slice(i, i + OUTPUT_BATCH)
-        );
-        summaries.forEach((summary) => found.set(summary.id, summary));
-      }
-    }
-
     const records: JobOutputRecord[] = [];
-    for (const id of ids) {
-      const dataset =
-        found.get(id) ?? (await galaxyClient.getDatasetSummary(id));
+    for (const [id, name] of Array.from(outputIds).slice(
+      0,
+      config.details.maxOutputs
+    )) {
+      const dataset = await galaxyClient.getDatasetSummary(id);
       records.push({
         datasetId: id,
-        name: names.get(id) as string,
+        name,
         fileSize: dataset.file_size ?? null,
         state: dataset.state ?? null,
         extension: dataset.extension ?? null,

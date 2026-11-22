@@ -29,28 +29,20 @@ const oomOutput = {
     'This job was terminated because it used more memory than it was allocated.',
   state: 'error',
 };
-// Output sizes of ok jobs come from GET /api/datasets?history_id=...&
-// q=type_id-in, one request per job. ds0a is the B2 case: ok, but empty.
-// ds0d is not returned by that call (it sits in another history) and is
-// fetched on its own.
+// Output sizes of ok jobs come from GET /api/datasets/{id}, one request per
+// output. ds0a is the B2 case: ok, but empty. ds0e was discovered, and the
+// test env sizes only two outputs per job, declared ones first.
 const okOutputs = [
-  {
-    id: 'ds0a',
-    file_size: 0,
-    state: 'ok',
-    extension: 'txt',
-    deleted: false,
-    purged: false,
-  },
-];
-const strayOutput = {
-  id: 'ds0d',
-  file_size: 1234,
+  { id: 'ds0a', file_size: 0 },
+  { id: 'ds0d', file_size: 1234 },
+  { id: 'ds0e', file_size: 99 },
+].map((o) => ({
+  ...o,
   state: 'ok',
   extension: 'txt',
   deleted: false,
   purged: false,
-};
+}));
 const okSlurm: GalaxyJob = {
   ...adminJob(0xc, '2026-11-21T11:00:00.000000'),
   job_runner_name: 'slurm',
@@ -67,12 +59,12 @@ function details(
   job: GalaxyJob,
   start: number,
   end: number,
-  outputIds: string[]
+  outputs: Record<string, string>
 ): GalaxyJobDetails {
   return {
     ...job,
     outputs: Object.fromEntries(
-      outputIds.map((id, i) => [`out_file${i + 1}`, { id, src: 'hda' }])
+      Object.entries(outputs).map(([name, id]) => [name, { id, src: 'hda' }])
     ),
     job_stderr: '',
     tool_stderr: '',
@@ -105,9 +97,15 @@ function details(
 
 const startA = Date.parse('2026-11-21T10:10:00Z') / 1000;
 const detailsById: Record<string, GalaxyJobDetails> = {
-  [okPulsar.id]: details(okPulsar, startA, startA + 600, ['ds0a', 'ds0d']),
-  [oomPulsar.id]: details(oomPulsar, startA, startA + 60, [oomOutput.id]),
-  [flaky.id]: details(flaky, startA, startA + 60, [oomOutput.id]),
+  [okPulsar.id]: details(okPulsar, startA, startA + 600, {
+    '__new_primary_file_out_file1|sample__': 'ds0e',
+    out_file1: 'ds0a',
+    out_file2: 'ds0d',
+  }),
+  [oomPulsar.id]: details(oomPulsar, startA, startA + 60, {
+    out_file1: oomOutput.id,
+  }),
+  [flaky.id]: details(flaky, startA, startA + 60, { out_file1: oomOutput.id }),
 };
 
 const galaxy = fakeGalaxy([okPulsar, oomPulsar, okSlurm, flaky]);
@@ -126,17 +124,12 @@ setFetchHandler(async (input, init) => {
     galaxy.requests.push(url);
     return json(oomOutput);
   }
-  if (url.pathname === `/api/datasets/${strayOutput.id}`) {
+  const output = okOutputs.find(
+    (o) => url.pathname === `/api/datasets/${o.id}`
+  );
+  if (output) {
     galaxy.requests.push(url);
-    return json(strayOutput);
-  }
-  if (url.pathname === '/api/datasets') {
-    galaxy.requests.push(url);
-    const q = url.searchParams;
-    const wanted = (q.get('qv') ?? '').split(',');
-    assert.equal(q.get('history_id'), okPulsar.history_id);
-    assert.equal(q.get('q'), 'type_id-in');
-    return json(okOutputs.filter((o) => wanted.includes(`dataset-${o.id}`)));
+    return json(output);
   }
   const match = url.pathname.match(
     /^\/api\/jobs\/([^/]+)(\/destination_params)?$/
@@ -198,9 +191,14 @@ describe('JobFetcherService.fetchNewJobs', () => {
     assert.equal(await prisma.job.count(), 3);
     assert.deepEqual(result.errors, []);
     // details and destination_params for the two cyclone_pulsar jobs, the
-    // error job's output for its failure message, and the ok job's output
-    // sizes (one batched request, one for the output it did not return)
+    // error job's output for its failure message, and the ok job's two
+    // declared outputs
     assert.equal(detailRequests(), 7);
+    // never the datasets index, which scans the whole history on Galaxy
+    assert.equal(
+      galaxy.requests.some((url) => url.pathname === '/api/datasets'),
+      false
+    );
 
     const a = await prisma.job.findUniqueOrThrow({
       where: { id: okPulsar.id },
@@ -211,6 +209,7 @@ describe('JobFetcherService.fetchNewJobs', () => {
     assert.equal(a.runStartTime?.toISOString(), '2026-11-21T10:10:00.000Z');
     assert.equal(a.runEndTime?.toISOString(), '2026-11-21T10:20:00.000Z');
     assert.match(a.destinationParams ?? '', /--mem=8000/);
+    assert.equal(a.outputCount, 3);
 
     const outputs = await prisma.jobOutput.findMany({
       where: { jobId: okPulsar.id },

@@ -40,6 +40,8 @@ model Job {
   // these jobs are retried, so widening the detail scope does not refetch
   // every older job.
   detailsError      String?           @map("details_error")
+  // All dataset outputs; at most DETAIL_MAX_OUTPUTS of them are sized.
+  outputCount       Int?              @map("output_count")
 
   // Relations
   jobErrors        JobError[]

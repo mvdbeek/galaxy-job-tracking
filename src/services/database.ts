@@ -116,6 +116,7 @@ export class DatabaseService {
       runStartTime: Date | null;
       runEndTime: Date | null;
       metrics: GalaxyJobMetric[];
+      outputCount: number;
       outputs: JobOutputRecord[];
       error: {
         stderr: string | null;
@@ -137,6 +138,7 @@ export class DatabaseService {
           runEndTime: details.runEndTime,
           detailsFetchedAt: new Date(),
           detailsError: null,
+          outputCount: details.outputCount,
         },
       }),
       this.prisma.jobMetric.deleteMany({ where: { jobId } }),
