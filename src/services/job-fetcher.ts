@@ -9,6 +9,7 @@ import { config } from '../config';
 import { categorizeError, extractErrorMessage } from './error-classifier';
 import { planWindows } from './job-windows';
 import { parseGalaxyDateTime } from '../utils/galaxy-time';
+import { DISCOVERED_OUTPUT_PREFIX } from '../utils/output-name';
 
 const CURSOR = 'job-fetcher';
 const MINUTE = 60 * 1000;
@@ -17,14 +18,16 @@ const BATCH_SIZE = 500;
 // Jobs whose details failed to load are retried for this long.
 const DETAIL_RETRY_MS = 7 * 24 * 60 * MINUTE;
 const DETAIL_RETRY_BATCH = 200;
-// Galaxy names datasets discovered at runtime after the declared output.
-const DISCOVERED_OUTPUT_PREFIX = '__new_primary_file_';
+// Empty outputs this recent get compared, a few tools per run.
+const COMPARE_SINCE_MS = 7 * 24 * 60 * MINUTE;
+const COMPARE_TOOLS_PER_RUN = 5;
 
 export interface JobFetchResult {
   totalJobsFetched: number;
   errorJobsFound: number;
   newJobsProcessed: number;
   detailsFetched: number;
+  comparedJobs: number;
   errors: Array<{ jobId: string; error: string }>;
 }
 
@@ -34,6 +37,7 @@ function emptyResult(): JobFetchResult {
     errorJobsFound: 0,
     newJobsProcessed: 0,
     detailsFetched: 0,
+    comparedJobs: 0,
     errors: [],
   };
 }
@@ -43,6 +47,7 @@ function addResult(total: JobFetchResult, part: JobFetchResult): void {
   total.errorJobsFound += part.errorJobsFound;
   total.newJobsProcessed += part.newJobsProcessed;
   total.detailsFetched += part.detailsFetched;
+  total.comparedJobs += part.comparedJobs;
   total.errors.push(...part.errors);
 }
 
@@ -56,18 +61,23 @@ function epochMetric(metrics: GalaxyJobMetric[], name: string): Date | null {
   return isNaN(seconds) ? null : new Date(seconds * 1000);
 }
 
+type OutputRef = { id: string; src: string };
+
 // Dataset id to output name, declared outputs before discovered ones, so a
-// capped job still sizes the outputs its tool declares.
-function datasetOutputs(details: GalaxyJobDetails): Map<string, string> {
-  const outputs = Object.entries(details.outputs ?? {})
-    .filter(([, output]) => output.src === 'hda')
+// capped job still sizes the outputs its tool declares. Library datasets and
+// collections, which have no dataset ref, are skipped.
+function datasetOutputs(
+  outputs: Array<[string, OutputRef | undefined]>
+): Map<string, string> {
+  const sorted = outputs
+    .filter((entry): entry is [string, OutputRef] => entry[1]?.src === 'hda')
     .sort(
       ([a], [b]) =>
         Number(a.startsWith(DISCOVERED_OUTPUT_PREFIX)) -
         Number(b.startsWith(DISCOVERED_OUTPUT_PREFIX))
     );
   const names = new Map<string, string>();
-  for (const [name, output] of outputs) {
+  for (const [name, output] of sorted) {
     if (!names.has(output.id)) {
       names.set(output.id, name);
     }
@@ -122,6 +132,7 @@ export class JobFetcherService {
     }
 
     addResult(result, await this.retryMissingDetails(now));
+    addResult(result, await this.compareEmptyOutputs(now));
     return result;
   }
 
@@ -193,7 +204,7 @@ export class JobFetcherService {
       job.id
     );
     const metrics = details.job_metrics ?? [];
-    const outputIds = datasetOutputs(details);
+    const outputIds = datasetOutputs(Object.entries(details.outputs ?? {}));
     const outputs = job.state === 'ok' ? await this.outputSizes(outputIds) : [];
 
     await database.storeJobDetails(job.id, {
@@ -250,6 +261,55 @@ export class JobFetcherService {
       });
     }
     return records;
+  }
+
+  /**
+   * An empty output on a detail runner may be normal for its tool. Sizes the
+   * outputs of the same tool's recent ok jobs on other runners, up to
+   * config.details.compareJobs per tool, so getEmptyOutputSummary can show
+   * whether they come out empty there too. Costs one request per compared
+   * job plus one per output, and nothing while no output is empty.
+   */
+  private async compareEmptyOutputs(now: Date): Promise<JobFetchResult> {
+    const result = emptyResult();
+    const prefixes = config.details.runnerPrefixes;
+    if (prefixes.length === 0) {
+      return result;
+    }
+    const tools = await database.getToolsWithEmptyOutputs(
+      new Date(now.getTime() - COMPARE_SINCE_MS),
+      prefixes
+    );
+    for (const toolId of tools.slice(0, COMPARE_TOOLS_PER_RUN)) {
+      const jobIds = await database.getJobsToCompare(
+        toolId,
+        prefixes,
+        config.details.compareJobs
+      );
+      for (const jobId of jobIds) {
+        try {
+          const outputs = datasetOutputs(
+            (await galaxyClient.getJobOutputs(jobId)).map((output) => [
+              output.name,
+              output.dataset,
+            ])
+          );
+          await database.storeJobOutputs(
+            jobId,
+            outputs.size,
+            await this.outputSizes(outputs)
+          );
+          result.comparedJobs++;
+        } catch (error) {
+          result.errors.push({ jobId, error: errorMessage(error) });
+          console.error(
+            `Failed to size outputs of job ${jobId} for comparison:`,
+            errorMessage(error)
+          );
+        }
+      }
+    }
+    return result;
   }
 
   private async retryMissingDetails(now: Date): Promise<JobFetchResult> {

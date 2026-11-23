@@ -209,17 +209,22 @@ async function showEmptyOutputs(
   await database.connect();
 
   console.log(
-    `\nok jobs with a 0-byte output, finished ${start.toISOString()} to ${end.toISOString()}`
+    `\nTool outputs that were 0 bytes in an ok job, finished ${start.toISOString()} to ${end.toISOString()}`
   );
   console.log('='.repeat(80));
   const rows = await database.getEmptyOutputSummary(start, end);
   if (rows.length === 0) {
     console.log('None among the jobs whose outputs were sized.');
   }
+  let previous = '';
   for (const row of rows) {
-    console.log(`${row.runner}  ${row.toolId}`);
+    const output = `${row.toolId}  ${row.output}`;
+    if (output !== previous) {
+      console.log(output);
+      previous = output;
+    }
     console.log(
-      `   ${row.emptyJobs} of ${row.sizedJobs} sized jobs, ${row.emptyOutputs} empty outputs`
+      `   ${row.runner}: empty in ${row.emptyJobs} of ${row.sizedJobs} sized jobs`
     );
   }
 

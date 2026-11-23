@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import type { GalaxyJob, GalaxyJobMetric } from './galaxy-client';
 import { parseGalaxyDateTime } from '../utils/galaxy-time';
+import { declaredOutputName } from '../utils/output-name';
 
 export interface JobOutputRecord {
   datasetId: string;
@@ -151,14 +152,7 @@ export class DatabaseService {
           metricUnit: this.extractUnit(metric.value) || null,
         })),
       }),
-      this.prisma.jobOutput.deleteMany({ where: { jobId } }),
-      this.prisma.jobOutput.createMany({
-        data: details.outputs.map((output) => ({
-          ...output,
-          jobId,
-          fileSize: output.fileSize === null ? null : BigInt(output.fileSize),
-        })),
-      }),
+      ...this.replaceOutputs(jobId, details.outputs),
       details.error
         ? this.prisma.jobError.upsert({
             where: { jobId },
@@ -167,6 +161,89 @@ export class DatabaseService {
           })
         : this.prisma.jobError.deleteMany({ where: { jobId } }),
     ]);
+  }
+
+  // Sizes of a job compared with an empty output, without its details.
+  async storeJobOutputs(
+    jobId: string,
+    outputCount: number,
+    outputs: JobOutputRecord[]
+  ): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.job.update({ where: { id: jobId }, data: { outputCount } }),
+      ...this.replaceOutputs(jobId, outputs),
+    ]);
+  }
+
+  private replaceOutputs(
+    jobId: string,
+    outputs: JobOutputRecord[]
+  ): [
+    ReturnType<PrismaClient['jobOutput']['deleteMany']>,
+    ReturnType<PrismaClient['jobOutput']['createMany']>,
+  ] {
+    return [
+      this.prisma.jobOutput.deleteMany({ where: { jobId } }),
+      this.prisma.jobOutput.createMany({
+        data: outputs.map((output) => ({
+          ...output,
+          jobId,
+          fileSize: output.fileSize === null ? null : BigInt(output.fileSize),
+        })),
+      }),
+    ];
+  }
+
+  // Tools with an empty ok output on one of these runners since then.
+  async getToolsWithEmptyOutputs(
+    since: Date,
+    runnerPrefixes: string[]
+  ): Promise<string[]> {
+    const jobs = await this.prisma.job.findMany({
+      where: {
+        state: 'ok',
+        updatedTime: { gte: since },
+        OR: runnerPrefixes.map((prefix) => ({
+          jobRunnerName: { startsWith: prefix },
+        })),
+        jobOutputs: { some: { state: 'ok', fileSize: BigInt(0) } },
+      },
+      select: { toolId: true },
+      distinct: ['toolId'],
+    });
+    return jobs.map((job) => job.toolId);
+  }
+
+  /**
+   * Recent ok jobs of this tool on any other runner whose outputs have not
+   * been sized yet, so that at most `limit` of them are ever compared.
+   */
+  async getJobsToCompare(
+    toolId: string,
+    runnerPrefixes: string[],
+    limit: number
+  ): Promise<string[]> {
+    const otherRunner = {
+      toolId,
+      state: 'ok',
+      jobRunnerName: { not: null },
+      NOT: runnerPrefixes.map((prefix) => ({
+        jobRunnerName: { startsWith: prefix },
+      })),
+    };
+    const compared = await this.prisma.job.count({
+      where: { ...otherRunner, outputCount: { not: null } },
+    });
+    if (compared >= limit) {
+      return [];
+    }
+    const jobs = await this.prisma.job.findMany({
+      where: { ...otherRunner, outputCount: null },
+      select: { id: true },
+      orderBy: { updatedTime: 'desc' },
+      take: limit - compared,
+    });
+    return jobs.map((job) => job.id);
   }
 
   private extractUnit(valueString: string): string | undefined {
@@ -289,16 +366,21 @@ export class DatabaseService {
    * jobs whose outputs were sized. Only tools with at least one empty output
    * are returned.
    */
+  /**
+   * Per tool output with an empty ok dataset in any sized job, how often it
+   * was empty on each runner. A deferred or discarded dataset has no file;
+   * only ok ones count.
+   */
   async getEmptyOutputSummary(
     start: Date,
     end: Date
   ): Promise<
     Array<{
-      runner: string | null;
       toolId: string;
+      output: string;
+      runner: string | null;
       sizedJobs: number;
       emptyJobs: number;
-      emptyOutputs: number;
     }>
   > {
     const jobs = await this.prisma.job.findMany({
@@ -310,41 +392,55 @@ export class DatabaseService {
       select: {
         toolId: true,
         jobRunnerName: true,
-        jobOutputs: { select: { fileSize: true, state: true } },
+        jobOutputs: { select: { name: true, fileSize: true, state: true } },
       },
     });
 
     const groups = new Map<
       string,
       {
-        runner: string | null;
         toolId: string;
+        output: string;
+        runner: string | null;
         sizedJobs: number;
         emptyJobs: number;
-        emptyOutputs: number;
       }
     >();
     for (const job of jobs) {
-      const key = `${job.jobRunnerName}\t${job.toolId}`;
-      const group = groups.get(key) ?? {
-        runner: job.jobRunnerName,
-        toolId: job.toolId,
-        sizedJobs: 0,
-        emptyJobs: 0,
-        emptyOutputs: 0,
-      };
-      // A deferred or discarded dataset has no file; only ok ones count.
-      const empty = job.jobOutputs.filter(
-        (output) => output.state === 'ok' && output.fileSize === BigInt(0)
-      ).length;
-      group.sizedJobs++;
-      group.emptyJobs += empty > 0 ? 1 : 0;
-      group.emptyOutputs += empty;
-      groups.set(key, group);
+      const empty = new Map<string, boolean>();
+      for (const output of job.jobOutputs) {
+        const name = declaredOutputName(output.name);
+        const isEmpty = output.state === 'ok' && output.fileSize === BigInt(0);
+        empty.set(name, (empty.get(name) ?? false) || isEmpty);
+      }
+      for (const [output, isEmpty] of empty) {
+        const key = `${job.toolId}\t${output}\t${job.jobRunnerName}`;
+        const group = groups.get(key) ?? {
+          toolId: job.toolId,
+          output,
+          runner: job.jobRunnerName,
+          sizedJobs: 0,
+          emptyJobs: 0,
+        };
+        group.sizedJobs++;
+        group.emptyJobs += isEmpty ? 1 : 0;
+        groups.set(key, group);
+      }
     }
+
+    const withEmpty = new Set(
+      Array.from(groups.values())
+        .filter((group) => group.emptyJobs > 0)
+        .map((group) => `${group.toolId}\t${group.output}`)
+    );
     return Array.from(groups.values())
-      .filter((group) => group.emptyJobs > 0)
-      .sort((a, b) => b.emptyJobs - a.emptyJobs);
+      .filter((group) => withEmpty.has(`${group.toolId}\t${group.output}`))
+      .sort(
+        (a, b) =>
+          a.toolId.localeCompare(b.toolId) ||
+          a.output.localeCompare(b.output) ||
+          (a.runner ?? '').localeCompare(b.runner ?? '')
+      );
   }
 
   async storeJobAggregate(

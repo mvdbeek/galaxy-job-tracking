@@ -31,11 +31,13 @@ const oomOutput = {
 };
 // Output sizes of ok jobs come from GET /api/datasets/{id}, one request per
 // output. ds0a is the B2 case: ok, but empty. ds0e was discovered, and the
-// test env sizes only two outputs per job, declared ones first.
+// test env sizes only two outputs per job, declared ones first. ds0c is the
+// same tool's output on slurm, sized to compare with ds0a.
 const okOutputs = [
   { id: 'ds0a', file_size: 0 },
   { id: 'ds0d', file_size: 1234 },
   { id: 'ds0e', file_size: 99 },
+  { id: 'ds0c', file_size: 4321 },
 ].map((o) => ({
   ...o,
   state: 'ok',
@@ -131,6 +133,17 @@ setFetchHandler(async (input, init) => {
     galaxy.requests.push(url);
     return json(output);
   }
+  if (url.pathname === `/api/jobs/${okSlurm.id}/outputs`) {
+    galaxy.requests.push(url);
+    // Galaxy 26.2 lists output collections here too, without a dataset
+    return json([
+      { name: 'out_file1', dataset: { id: 'ds0c', src: 'hda' } },
+      {
+        name: 'out_list',
+        dataset_collection_instance: { id: 'hc01', src: 'hdca' },
+      },
+    ]);
+  }
   const match = url.pathname.match(
     /^\/api\/jobs\/([^/]+)(\/destination_params)?$/
   );
@@ -191,9 +204,9 @@ describe('JobFetcherService.fetchNewJobs', () => {
     assert.equal(await prisma.job.count(), 3);
     assert.deepEqual(result.errors, []);
     // details and destination_params for the two cyclone_pulsar jobs, the
-    // error job's output for its failure message, and the ok job's two
-    // declared outputs
-    assert.equal(detailRequests(), 7);
+    // error job's output for its failure message, the ok job's two declared
+    // outputs, then okSlurm's outputs and their size, to compare the empty one
+    assert.equal(detailRequests(), 9);
     // never the datasets index, which scans the whole history on Galaxy
     assert.equal(
       galaxy.requests.some((url) => url.pathname === '/api/datasets'),
@@ -229,11 +242,18 @@ describe('JobFetcherService.fetchNewJobs', () => {
       ),
       [
         {
-          runner: 'cyclone_pulsar',
           toolId: 'cat1',
+          output: 'out_file1',
+          runner: 'cyclone_pulsar',
           sizedJobs: 1,
           emptyJobs: 1,
-          emptyOutputs: 1,
+        },
+        {
+          toolId: 'cat1',
+          output: 'out_file1',
+          runner: 'slurm',
+          sizedJobs: 1,
+          emptyJobs: 0,
         },
       ]
     );
@@ -243,9 +263,11 @@ describe('JobFetcherService.fetchNewJobs', () => {
       0
     );
 
+    // compared, but its details were never fetched
     const c = await prisma.job.findUniqueOrThrow({ where: { id: okSlurm.id } });
     assert.equal(c.jobRunnerName, 'slurm');
     assert.equal(c.detailsFetchedAt, null);
+    assert.equal(c.outputCount, 1);
 
     // the category depends on the message from the output's misc_info
     const job = await prisma.job.findUniqueOrThrow({
@@ -279,7 +301,7 @@ describe('JobFetcherService.fetchNewJobs', () => {
       await prisma.jobMetric.count({ where: { jobId: oomPulsar.id } }),
       3
     );
-    assert.equal(await prisma.jobOutput.count(), 2);
+    assert.equal(await prisma.jobOutput.count(), 3);
   });
 
   it('keeps the cursor when the listing fails', async () => {
@@ -318,7 +340,7 @@ describe('JobFetcherService.fetchNewJobs', () => {
     });
     assert.notEqual(stored.detailsFetchedAt, null);
     assert.equal(
-      galaxy.requests.some((url) => url.pathname.includes(okSlurm.id)),
+      galaxy.requests.some((url) => url.pathname === `/api/jobs/${okSlurm.id}`),
       false
     );
   });

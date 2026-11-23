@@ -83,6 +83,7 @@ export class SchedulerService {
         errorJobs: result.errorJobsFound,
         newJobs: result.newJobsProcessed,
         detailsFetched: result.detailsFetched,
+        comparedJobs: result.comparedJobs,
         errors: result.errors.length,
       });
 

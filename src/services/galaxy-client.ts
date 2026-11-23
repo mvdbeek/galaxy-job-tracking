@@ -251,6 +251,26 @@ export class GalaxyApiClient {
     return (data as { misc_info?: string | null }).misc_info ?? null;
   }
 
+  // Name and dataset of each output, without the rest of the job. Galaxy
+  // 26.2 also lists output collections, which have no dataset; the
+  // generated types predate that.
+  async getJobOutputs(
+    jobId: string
+  ): Promise<Array<{ name: string; dataset?: { id: string; src: string } }>> {
+    const { data, error } = await this.client.GET(
+      '/api/jobs/{job_id}/outputs',
+      { params: { path: { job_id: jobId } } }
+    );
+
+    if (error) {
+      throw new Error(
+        `Failed to fetch outputs of job ${jobId}: ${JSON.stringify(error)}`
+      );
+    }
+
+    return data;
+  }
+
   // A primary key lookup. Not the datasets index filtered by type_id: Galaxy
   // cannot use an index for that filter and scans the whole history, twice.
   async getDatasetSummary(datasetId: string): Promise<GalaxyDatasetSummary> {

@@ -235,6 +235,7 @@ time, and the cursor survives restarts.
 | `GALAXY_REQUEST_TIMEOUT_MS` | Aborts and retries a Galaxy request that has not been answered by then | `60000` |
 | `DETAIL_RUNNER_PREFIXES` | Comma-separated. Also fetch details and output sizes for ok jobs whose runner starts with one of these, e.g. `cyclone_pulsar` | unset |
 | `DETAIL_MAX_OUTPUTS` | Outputs sized per ok job, one request each; declared outputs come before discovered ones. `jobs.output_count` holds the full count | `20` |
+| `EMPTY_OUTPUT_COMPARE_JOBS` | When an output on a `DETAIL_RUNNER_PREFIXES` runner is 0 bytes, size the outputs of up to this many recent ok jobs of the same tool on other runners, to compare | `20` |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |
 

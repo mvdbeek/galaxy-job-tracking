@@ -54,6 +54,9 @@ export const config = {
     runnerPrefixes: readList(process.env.DETAIL_RUNNER_PREFIXES),
     // Outputs sized per ok job, one request each.
     maxOutputs: parseInt(process.env.DETAIL_MAX_OUTPUTS || '20', 10),
+    // When one of their outputs is empty, the outputs of up to this many
+    // recent ok jobs of the same tool on other runners are sized to compare.
+    compareJobs: parseInt(process.env.EMPTY_OUTPUT_COMPARE_JOBS || '20', 10),
   },
 };
 
