@@ -325,10 +325,24 @@ export class GalaxyApiClient {
     startTime: Date,
     endTime: Date
   ): Promise<GalaxyJob[]> {
+    return this.getJobsInStates(TERMINAL_STATES, startTime, endTime);
+  }
+
+  /**
+   * Jobs in one of `states` last updated in [startTime, endTime]. For an
+   * unfinished job update_time is when it entered its current state. A job
+   * that changes state while the window is paged may be missed, which a
+   * snapshot can live with.
+   */
+  async getJobsInStates(
+    states: string[],
+    startTime: Date,
+    endTime: Date
+  ): Promise<GalaxyJob[]> {
     return collectJobsInWindow(
       (window: TimeWindow, limit: number, offset: number) =>
         this.getJobs({
-          state: TERMINAL_STATES,
+          state: states,
           order_by: 'update_time',
           date_range_min: formatGalaxyDateTime(window.start),
           date_range_max: formatGalaxyDateTime(window.end),

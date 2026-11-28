@@ -2,8 +2,9 @@
 
 import { scheduler } from './services/scheduler';
 import { aggregator } from './services/aggregator';
-import { database } from './services/database';
-import { validateConfig } from './config';
+import { database, type QueueGroup } from './services/database';
+import { QUEUE_CURSOR } from './services/queue-snapshot';
+import { config, validateConfig } from './config';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -69,6 +70,10 @@ async function main(): Promise<void> {
 
       case 'empty-outputs':
         await showEmptyOutputs(args[1], args[2]);
+        break;
+
+      case 'queue':
+        await showQueue(args[1]);
         break;
 
       default:
@@ -231,6 +236,112 @@ async function showEmptyOutputs(
   await database.disconnect();
 }
 
+function age(since: Date, now: Date): string {
+  const hours = (now.getTime() - since.getTime()) / (60 * 60 * 1000);
+  return hours < 48 ? `${hours.toFixed(1)} h` : `${(hours / 24).toFixed(1)} d`;
+}
+
+function totalsByStateAndRunner(
+  groups: QueueGroup[]
+): Map<
+  string,
+  {
+    state: string;
+    runner: string | null;
+    jobs: number;
+    stale: number;
+    oldest: Date;
+  }
+> {
+  const totals = new Map<
+    string,
+    {
+      state: string;
+      runner: string | null;
+      jobs: number;
+      stale: number;
+      oldest: Date;
+    }
+  >();
+  for (const group of groups) {
+    const key = `${group.state}\t${group.runner}`;
+    const total = totals.get(key);
+    if (!total) {
+      totals.set(key, {
+        state: group.state,
+        runner: group.runner,
+        jobs: group.jobs,
+        stale: group.staleJobs,
+        oldest: group.oldestUpdateTime,
+      });
+    } else {
+      total.jobs += group.jobs;
+      total.stale += group.staleJobs;
+      if (group.oldestUpdateTime < total.oldest) {
+        total.oldest = group.oldestUpdateTime;
+      }
+    }
+  }
+  return totals;
+}
+
+async function showQueue(compareHours = '24'): Promise<void> {
+  await database.connect();
+
+  // The cursor, not the newest rows: a snapshot that found no unfinished
+  // jobs stores none.
+  const takenAt = await database.getLastProcessedTime(QUEUE_CURSOR);
+  if (!takenAt) {
+    console.log('No queue snapshot yet.');
+    await database.disconnect();
+    return;
+  }
+  const groups = await database.getQueueGroups(takenAt);
+  const earlierAt = await database.getQueueSnapshotTime(
+    new Date(takenAt.getTime() - Number(compareHours) * 60 * 60 * 1000)
+  );
+  const earlier = totalsByStateAndRunner(
+    earlierAt ? await database.getQueueGroups(earlierAt) : []
+  );
+
+  console.log(
+    `\nUnfinished jobs at ${takenAt.toISOString()}` +
+      (earlierAt ? `, against ${earlierAt.toISOString()}` : '')
+  );
+  console.log('='.repeat(80));
+  console.log(
+    `${'state'.padEnd(10)} ${'runner'.padEnd(24)} ${'jobs'.padStart(7)} ${'before'.padStart(7)} ${'stale'.padStart(7)} ${'oldest in state'.padStart(16)}`
+  );
+  const rows = Array.from(totalsByStateAndRunner(groups).entries()).sort(
+    ([, a], [, b]) => a.state.localeCompare(b.state) || b.jobs - a.jobs
+  );
+  for (const [key, row] of rows) {
+    const before = earlier.get(key)?.jobs ?? 0;
+    console.log(
+      `${row.state.padEnd(10)} ${String(row.runner).padEnd(24)} ${String(row.jobs).padStart(7)} ${String(before).padStart(7)} ${String(row.stale).padStart(7)} ${age(row.oldest, takenAt).padStart(16)}`
+    );
+  }
+
+  const stale = groups
+    .filter((group) => group.staleJobs > 0)
+    .sort((a, b) => b.staleJobs - a.staleJobs)
+    .slice(0, 20);
+  console.log(
+    `\nTools with jobs in their state for over ${config.queue.staleHours} h, most first`
+  );
+  if (stale.length === 0) {
+    console.log('None.');
+  }
+  for (const group of stale) {
+    console.log(`${group.toolId}`);
+    console.log(
+      `   ${group.state} ${group.runner ? `on ${group.runner}` : '(not yet dispatched)'}: ${group.staleJobs} of ${group.jobs} jobs, ${group.histories} histories, oldest ${age(group.oldestUpdateTime, takenAt)} in state (created ${age(group.oldestCreateTime, takenAt)} ago), job ${group.oldestJobId}`
+    );
+  }
+
+  await database.disconnect();
+}
+
 function showUsage(): void {
   console.log(`
 Galaxy Job Tracking System
@@ -248,6 +359,8 @@ Commands:
   destinations [start] [end]     Show destination performance statistics
   runners [start] [end]          Jobs per runner and state, and how many got details
   empty-outputs [start] [end]    ok jobs with a 0-byte output (B2), per runner and tool
+  queue [hours]                  Unfinished jobs per state and runner in the latest
+                                 snapshot, against the one [hours] (default 24) earlier
 
 Examples:
   npm run dev start
@@ -268,6 +381,11 @@ Environment Variables:
   FETCH_CHUNK_MINUTES           Cursor advances after each chunk (default: 60)
   DETAIL_RUNNER_PREFIXES        Comma-separated; also fetch details (and output
                                 sizes) for ok jobs on these runners
+  QUEUE_SNAPSHOT_MINUTES        Count unfinished jobs this often, after a poll
+                                (default: 60; 0 turns it off)
+  QUEUE_STATES                  States counted (default: new,queued,running)
+  QUEUE_STALE_HOURS             In its state this long counts as stale (default: 24)
+  QUEUE_LOOKBACK_DAYS           Ignore jobs not updated for longer (default: 365)
 `);
 }
 

@@ -58,6 +58,18 @@ export const config = {
     // recent ok jobs of the same tool on other runners are sized to compare.
     compareJobs: parseInt(process.env.EMPTY_OUTPUT_COMPARE_JOBS || '20', 10),
   },
+  queue: {
+    // Unfinished jobs are counted after the first poll this long after the
+    // last count; 0 turns it off.
+    snapshotMinutes: parseInt(process.env.QUEUE_SNAPSHOT_MINUTES || '60', 10),
+    // paused (waiting on the user) and waiting are left out by default: they
+    // pile up on purpose and say nothing about a destination.
+    states: readList(process.env.QUEUE_STATES || 'new,queued,running'),
+    // A job this long in its state counts as stale.
+    staleHours: parseInt(process.env.QUEUE_STALE_HOURS || '24', 10),
+    // Unfinished jobs last updated before this are not looked for.
+    lookbackDays: parseInt(process.env.QUEUE_LOOKBACK_DAYS || '365', 10),
+  },
 };
 
 export function validateConfig(): void {

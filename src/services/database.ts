@@ -13,6 +13,19 @@ export interface JobOutputRecord {
   purged: boolean;
 }
 
+// Unfinished jobs of one state, runner and tool in a queue snapshot.
+export interface QueueGroup {
+  state: string;
+  runner: string | null;
+  toolId: string;
+  jobs: number;
+  staleJobs: number;
+  histories: number;
+  oldestUpdateTime: Date;
+  oldestCreateTime: Date;
+  oldestJobId: string;
+}
+
 export class DatabaseService {
   private prisma: PrismaClient;
 
@@ -478,6 +491,53 @@ export class DatabaseService {
         errorCount,
         totalCount,
         errorRate,
+      },
+    });
+  }
+
+  // The groups and the cursor together, so a snapshot is stored whole or
+  // not at all and its time is known even when no job was unfinished.
+  async storeQueueSnapshot(
+    takenAt: Date,
+    groups: QueueGroup[],
+    cursor: string
+  ): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.queueSnapshot.createMany({
+        data: groups.map((group) => ({ ...group, takenAt })),
+      }),
+      this.prisma.processingStatus.upsert({
+        where: { processingType: cursor },
+        update: { lastProcessedTime: takenAt },
+        create: { processingType: cursor, lastProcessedTime: takenAt },
+      }),
+    ]);
+  }
+
+  // When the latest snapshot that found unfinished jobs was taken, at or
+  // before `at`.
+  async getQueueSnapshotTime(at: Date): Promise<Date | null> {
+    const latest = await this.prisma.queueSnapshot.findFirst({
+      where: { takenAt: { lte: at } },
+      orderBy: { takenAt: 'desc' },
+      select: { takenAt: true },
+    });
+    return latest?.takenAt ?? null;
+  }
+
+  async getQueueGroups(takenAt: Date): Promise<QueueGroup[]> {
+    return this.prisma.queueSnapshot.findMany({
+      where: { takenAt },
+      select: {
+        state: true,
+        runner: true,
+        toolId: true,
+        jobs: true,
+        staleJobs: true,
+        histories: true,
+        oldestUpdateTime: true,
+        oldestCreateTime: true,
+        oldestJobId: true,
       },
     });
   }

@@ -145,3 +145,28 @@ model ProcessingStatus {
   @@map("processing_status")
   @@unique([processingType])
 }
+// Jobs that have not finished, counted every QUEUE_SNAPSHOT_MINUTES. The
+// fetcher only sees jobs once they finish, so a backlog or a destination that
+// stopped running jobs shows up here first. One row per snapshot, state,
+// runner and tool; the snapshot time is also the queue-snapshot cursor in
+// processing_status, so a snapshot with no unfinished jobs is still recorded.
+model QueueSnapshot {
+  id               Int      @id @default(autoincrement())
+  takenAt          DateTime @map("taken_at")
+  state            String
+  // Null for jobs no handler has dispatched yet (state new).
+  runner           String?
+  toolId           String   @map("tool_id")
+  jobs             Int
+  // Jobs whose update_time is older than QUEUE_STALE_HOURS, i.e. that have
+  // been in this state at least that long.
+  staleJobs        Int      @map("stale_jobs")
+  histories        Int
+  oldestUpdateTime DateTime @map("oldest_update_time")
+  oldestCreateTime DateTime @map("oldest_create_time")
+  // The job with the oldest update_time, to look up on Galaxy.
+  oldestJobId      String   @map("oldest_job_id")
+
+  @@map("queue_snapshots")
+  @@index([takenAt])
+}

@@ -116,6 +116,17 @@ npm run dev handlers 2024-01-01 2024-01-31
 npm run dev destinations 2024-01-01 2024-01-31
 ```
 
+#### Unfinished Jobs
+The fetcher only sees a job once it finishes, so a backlog, or a destination
+that stopped running jobs, would only show as fewer finished jobs. The service
+also counts the jobs in `new`, `queued` or `running` once an hour, per runner
+and tool, with how long the oldest has been in its state. This shows the
+latest count against the one 24 (or the given) hours earlier:
+```bash
+npm run dev queue
+npm run dev queue 6
+```
+
 ## Database Schema
 
 The system uses the following main tables:
@@ -236,6 +247,10 @@ time, and the cursor survives restarts.
 | `DETAIL_RUNNER_PREFIXES` | Comma-separated. Also fetch details and output sizes for ok jobs whose runner starts with one of these, e.g. `cyclone_pulsar` | unset |
 | `DETAIL_MAX_OUTPUTS` | Outputs sized per ok job, one request each; declared outputs come before discovered ones. `jobs.output_count` holds the full count | `20` |
 | `EMPTY_OUTPUT_COMPARE_JOBS` | When an output on a `DETAIL_RUNNER_PREFIXES` runner is 0 bytes, size the outputs of up to this many recent ok jobs of the same tool on other runners, to compare | `20` |
+| `QUEUE_SNAPSHOT_MINUTES` | After a poll, count the jobs that have not finished if this long has passed since the last count (`queue` shows them); `0` turns it off | `60` |
+| `QUEUE_STATES` | Comma-separated states counted. `paused` and `waiting` pile up on purpose and are left out | `new,queued,running` |
+| `QUEUE_STALE_HOURS` | A job this long in its state counts as stale | `24` |
+| `QUEUE_LOOKBACK_DAYS` | Unfinished jobs not updated for longer are not looked for | `365` |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |
 

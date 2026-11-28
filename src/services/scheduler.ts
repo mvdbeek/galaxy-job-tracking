@@ -1,5 +1,6 @@
 import * as cron from 'node-cron';
 import { jobFetcher } from './job-fetcher';
+import { queueSnapshot } from './queue-snapshot';
 import { aggregator } from './aggregator';
 import { database } from './database';
 import { config } from '../config';
@@ -92,6 +93,16 @@ export class SchedulerService {
       }
     } catch (error) {
       console.error('Failed to run job fetching:', error);
+    }
+    // After the poll, not on a cron of its own, so the two never send
+    // requests to Galaxy at the same time.
+    try {
+      if (await queueSnapshot.isDue()) {
+        const snapshot = await queueSnapshot.takeSnapshot();
+        console.log('Queue snapshot taken:', snapshot);
+      }
+    } catch (error) {
+      console.error('Failed to take queue snapshot:', error);
     } finally {
       this.isFetching = false;
     }
