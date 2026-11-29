@@ -139,8 +139,14 @@ describe('QueueSnapshotService.takeSnapshot', () => {
       expanse?.oldestUnsubmittedTime,
       new Date('2026-11-20T12:00:00Z')
     );
+    // Polls every 10 min: the next poll ends either just short of the hour,
+    // which takes the snapshot, or one poll earlier, which does not.
     assert.equal(
-      await queueSnapshot.isDue(new Date('2026-11-28T09:59:00Z')),
+      await queueSnapshot.isDue(new Date('2026-11-28T09:59:49Z')),
+      true
+    );
+    assert.equal(
+      await queueSnapshot.isDue(new Date('2026-11-28T09:50:00Z')),
       false
     );
   });

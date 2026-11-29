@@ -73,16 +73,25 @@ export function groupUnfinishedJobs(
 }
 
 export class QueueSnapshotService {
-  // Whether QUEUE_SNAPSHOT_MINUTES have passed since the last snapshot.
+  // Whether QUEUE_SNAPSHOT_MINUTES have passed since the last snapshot, give
+  // or take half a poll interval. The check only runs after a poll, and the
+  // snapshot is stamped when the poll ends, so polls end a few seconds
+  // earlier or later each hour; without the slack, a poll ending just short
+  // of the hour skips to the next one and snapshots drift to every 70 min.
   async isDue(now = new Date()): Promise<boolean> {
-    if (config.queue.snapshotMinutes <= 0) {
+    const period = config.queue.snapshotMinutes * 60000;
+    if (period <= 0) {
       return false;
     }
     const last = await database.getLastProcessedTime(QUEUE_CURSOR);
-    return (
-      !last ||
-      now.getTime() - last.getTime() >= config.queue.snapshotMinutes * 60000
+    if (!last) {
+      return true;
+    }
+    const slack = Math.min(
+      (config.polling.intervalMinutes * 60000) / 2,
+      period / 2
     );
+    return now.getTime() - last.getTime() >= period - slack;
   }
 
   async takeSnapshot(

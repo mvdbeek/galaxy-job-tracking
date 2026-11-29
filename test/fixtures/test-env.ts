@@ -12,6 +12,7 @@ Object.assign(process.env, {
   GALAXY_URL: 'https://galaxy.example.org',
   GALAXY_API_KEY: 'not-a-real-key',
   GALAXY_MIN_REQUEST_INTERVAL_MS: '0',
+  POLL_INTERVAL_MINUTES: '10',
   LOOKBACK_HOURS: '2',
   FETCH_CHUNK_MINUTES: '60',
   FETCH_SETTLE_LAG_MINUTES: '2',

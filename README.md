@@ -250,7 +250,7 @@ time, and the cursor survives restarts.
 | `DETAIL_RUNNER_PREFIXES` | Comma-separated. Also fetch details and output sizes for ok jobs whose runner starts with one of these, e.g. `cyclone_pulsar` | unset |
 | `DETAIL_MAX_OUTPUTS` | Outputs sized per ok job, one request each; declared outputs come before discovered ones. `jobs.output_count` holds the full count | `20` |
 | `EMPTY_OUTPUT_COMPARE_JOBS` | When an output on a `DETAIL_RUNNER_PREFIXES` runner is 0 bytes, size the outputs of up to this many recent ok jobs of the same tool on other runners, to compare | `20` |
-| `QUEUE_SNAPSHOT_MINUTES` | After a poll, count the jobs that have not finished if this long has passed since the last count (`queue` shows them); `0` turns it off | `60` |
+| `QUEUE_SNAPSHOT_MINUTES` | After a poll, count the jobs that have not finished if this long, give or take half a poll interval, has passed since the last count (`queue` shows them); `0` turns it off | `60` |
 | `QUEUE_STATES` | Comma-separated states counted. `paused` and `waiting` pile up on purpose and are left out | `new,queued,running` |
 | `QUEUE_STALE_HOURS` | A job this long in its state counts as stale | `24` |
 | `QUEUE_LOOKBACK_DAYS` | Unfinished jobs not updated for longer are not looked for | `365` |
