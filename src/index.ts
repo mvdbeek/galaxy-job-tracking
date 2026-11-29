@@ -324,8 +324,8 @@ async function showQueue(compareHours = '24'): Promise<void> {
     );
   }
 
-  // Dispatched to a runner but never submitted to it: a stuck runner or
-  // handler, as on 11-27 when Celery starvation blocked Pulsar submission.
+  // Dispatched to a runner but never handed over to it: stuck in Galaxy, as
+  // on 11-27 when Celery starvation blocked Pulsar submission.
   const unsubmitted = groups
     .filter((group) => group.oldestUnsubmittedTime !== null)
     .sort(

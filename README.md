@@ -122,9 +122,12 @@ that stopped running jobs, would only show as fewer finished jobs. The service
 also counts the jobs in `new`, `queued` or `running` once an hour, per runner
 and tool, with how long the oldest has been in its state. This shows the
 latest count against the one 24 (or the given) hours earlier. It also counts
-jobs a handler dispatched to a runner that have no external id, i.e. that the
-runner never submitted (Grafana's "dispatched and not submitted", but per
-runner and tool), and lists them oldest first:
+jobs a handler dispatched to a runner that have no external id, i.e. that
+Galaxy never handed over (Grafana's "dispatched and not submitted", but per
+runner and tool), and lists them oldest first. For a Pulsar runner the
+external id is set once Galaxy has sent the job to Pulsar, so a job queued
+for hours with one may still be stuck in Pulsar rather than in the cluster's
+queue:
 ```bash
 npm run dev queue
 npm run dev queue 6

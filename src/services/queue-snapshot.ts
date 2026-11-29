@@ -11,7 +11,9 @@ const HOUR = 60 * 60 * 1000;
  * update_time, which Galaxy sets on every state change, is older than
  * `staleBefore`. A job is unsubmitted when a handler has dispatched it to a
  * runner (job_runner_name is set, and Galaxy marks it queued) but it has no
- * external id, so the runner never submitted it.
+ * external id, so Galaxy never handed it over. For Pulsar runners the
+ * external id is set once the job is sent to Pulsar, so having one does not
+ * mean the job reached the cluster's queue.
  */
 export function groupUnfinishedJobs(
   jobs: GalaxyJob[],
