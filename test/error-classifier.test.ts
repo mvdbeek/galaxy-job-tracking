@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { categorizeError } from '../src/services/error-classifier';
+import {
+  categorizeError,
+  extractErrorMessage,
+} from '../src/services/error-classifier';
 import type { GalaxyJobDetails } from '../src/services/galaxy-client';
 
 // Shaped like GET /api/jobs/{job_id}?full=true for an admin
@@ -207,5 +210,41 @@ describe('categorizeError', () => {
     it('returns unknown_error when nothing matches', () => {
       assert.equal(categorizeError(errorJob({})), 'unknown_error');
     });
+  });
+});
+
+describe('extractErrorMessage', () => {
+  // Stampede3: Lmod writes this to job_stderr on every job.
+  const lmodNote =
+    'Note: the module "xalt" cannot be unloaded because it was not loaded.';
+
+  it("takes the tool's error over job_stderr noise", () => {
+    const job = errorJob({
+      exit_code: 1,
+      job_stderr: `${lmodNote}\n`,
+      tool_stderr:
+        'INFO:\tRunning BUSCO\nERROR:\tPlacements failed\nINFO:\tdone\n',
+    });
+    assert.equal(extractErrorMessage(job), 'ERROR:\tPlacements failed');
+  });
+
+  it("falls back to the tool's last line before job_stderr", () => {
+    const job = errorJob({
+      exit_code: 1,
+      job_stderr: `${lmodNote}\n`,
+      tool_stderr: 'malloc(): corrupted top size\n',
+    });
+    assert.equal(extractErrorMessage(job), 'malloc(): corrupted top size');
+  });
+
+  it('uses job_stderr when the tool wrote nothing', () => {
+    const job = errorJob({
+      exit_code: 1,
+      job_stderr: 'slurmstepd: error: *** JOB 1 CANCELLED ***\n',
+    });
+    assert.equal(
+      extractErrorMessage(job),
+      'slurmstepd: error: *** JOB 1 CANCELLED ***'
+    );
   });
 });

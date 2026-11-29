@@ -138,7 +138,12 @@ export function categorizeError(job: GalaxyJobDetails): ErrorCategory {
 }
 
 export function extractErrorMessage(job: GalaxyJobDetails): string {
-  const stderr = job.job_stderr || job.tool_stderr || '';
+  // The tool's stderr first: job_stderr can be non-empty on every job of a
+  // destination (Lmod's "module xalt cannot be unloaded" on Stampede3) and
+  // would hide the tool's error.
+  const stderrs = [job.tool_stderr, job.job_stderr]
+    .filter((text): text is string => Boolean(text))
+    .map((text) => text.split('\n').filter((line) => line.trim()));
   const traceback = job.traceback || '';
   const jobMessages = job.job_messages || [];
 
@@ -152,15 +157,16 @@ export function extractErrorMessage(job: GalaxyJobDetails): string {
     if (lastLine) return lastLine;
   }
 
-  if (stderr) {
-    const lines = stderr.split('\n').filter((line) => line.trim());
-    const errorLines = lines.filter(
+  for (const lines of stderrs) {
+    const errorLine = lines.find(
       (line) =>
         line.toLowerCase().includes('error') ||
         line.toLowerCase().includes('exception') ||
         line.toLowerCase().includes('failed')
     );
-    if (errorLines.length > 0) return errorLines[0];
+    if (errorLine) return errorLine;
+  }
+  for (const lines of stderrs) {
     if (lines.length > 0) return lines[lines.length - 1];
   }
 

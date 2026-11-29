@@ -104,9 +104,15 @@ const detailsById: Record<string, GalaxyJobDetails> = {
     out_file1: 'ds0a',
     out_file2: 'ds0d',
   }),
-  [oomPulsar.id]: details(oomPulsar, startA, startA + 60, {
-    out_file1: oomOutput.id,
-  }),
+  [oomPulsar.id]: {
+    ...details(oomPulsar, startA, startA + 60, { out_file1: oomOutput.id }),
+    // As on Stampede3: Lmod writes to job_stderr on every job, and the
+    // tool's error is only in tool_stderr.
+    job_stderr:
+      'Note: the module "xalt" cannot be unloaded because it was not loaded.\n',
+    tool_stderr: 'Traceback (most recent call last):\nMemoryError\n',
+    tool_stdout: 'running\n',
+  },
   [flaky.id]: details(flaky, startA, startA + 60, { out_file1: oomOutput.id }),
 };
 
@@ -278,6 +284,14 @@ describe('JobFetcherService.fetchNewJobs', () => {
       where: { jobId: oomPulsar.id },
     });
     assert.equal(error.errorType, 'memory_limit_reached');
+    // Both streams are kept, not job_stderr || tool_stderr.
+    assert.equal(error.jobStderr, detailsById[oomPulsar.id].job_stderr);
+    assert.equal(
+      error.toolStderr,
+      'Traceback (most recent call last):\nMemoryError\n'
+    );
+    assert.equal(error.toolStdout, 'running\n');
+    assert.equal(error.jobStdout, null);
 
     const cursor = await database.getLastProcessedTime('job-fetcher');
     assert.equal(cursor?.toISOString(), '2026-11-21T12:00:00.000Z');

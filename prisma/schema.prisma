@@ -61,8 +61,14 @@ model Job {
 model JobError {
   id            Int      @id @default(autoincrement())
   jobId         String   @unique @map("job_id")
-  stderr        String?
-  stdout        String?
+  // Galaxy's job_stderr/job_stdout: the job script and the batch system,
+  // e.g. Lmod notes on Stampede3. Rows stored before 2026-11-29 hold
+  // tool_stderr/tool_stdout here instead when the job_ field was empty.
+  jobStderr     String?  @map("stderr")
+  jobStdout     String?  @map("stdout")
+  // The tool's own output, where its error messages are.
+  toolStderr    String?  @map("tool_stderr")
+  toolStdout    String?  @map("tool_stdout")
   errorType     String?  @map("error_type")
   errorMessage  String?  @map("error_message")
   createdAt     DateTime @default(now()) @map("created_at")

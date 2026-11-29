@@ -136,8 +136,10 @@ export class DatabaseService {
       outputCount: number;
       outputs: JobOutputRecord[];
       error: {
-        stderr: string | null;
-        stdout: string | null;
+        jobStderr: string | null;
+        jobStdout: string | null;
+        toolStderr: string | null;
+        toolStdout: string | null;
         errorType: string;
         errorMessage: string;
       } | null;

@@ -218,8 +218,10 @@ export class JobFetcherService {
       error:
         job.state === 'error'
           ? {
-              stderr: details.job_stderr || details.tool_stderr || null,
-              stdout: details.job_stdout || details.tool_stdout || null,
+              jobStderr: details.job_stderr || null,
+              jobStdout: details.job_stdout || null,
+              toolStderr: details.tool_stderr || null,
+              toolStdout: details.tool_stdout || null,
               errorType: categorizeError(details),
               errorMessage: extractErrorMessage(details),
             }
