@@ -133,6 +133,15 @@ npm run dev queue
 npm run dev queue 6
 ```
 
+#### Refetch Errors
+Errors stored before 2026-11-29 hold `job_stderr || tool_stderr`, so a
+destination whose job script always writes to stderr (Lmod on Stampede3) hid
+the tool's error. This fetches their details again, 3 Galaxy requests per job:
+```bash
+npm run dev refetch-errors stampede3            # last 30 days
+npm run dev refetch-errors stampede3 2026-11-01
+```
+
 ## Database Schema
 
 The system uses the following main tables:

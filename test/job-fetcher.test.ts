@@ -358,4 +358,36 @@ describe('JobFetcherService.fetchNewJobs', () => {
       false
     );
   });
+  it('refetches errors stored before tool_stderr was kept', async () => {
+    // As the fetcher stored it before: job_stderr || tool_stderr.
+    await prisma.jobError.update({
+      where: { jobId: oomPulsar.id },
+      data: {
+        jobStderr: detailsById[oomPulsar.id].job_stderr,
+        toolStderr: null,
+        toolStdout: null,
+      },
+    });
+    const before = detailRequests();
+
+    const result = await jobFetcher.refetchErrors(
+      'cyclone_pulsar',
+      new Date('2026-11-01T00:00:00Z')
+    );
+
+    // flaky failed with an empty tool_stderr, so it is picked up too.
+    assert.equal(result.detailsFetched, 2);
+    assert.deepEqual(result.errors, []);
+    // The job, its output's misc_info and its destination params.
+    assert.equal(detailRequests() - before, 6);
+    const error = await prisma.jobError.findUniqueOrThrow({
+      where: { jobId: oomPulsar.id },
+    });
+    assert.equal(error.toolStderr, detailsById[oomPulsar.id].tool_stderr);
+    assert.equal(error.jobStderr, detailsById[oomPulsar.id].job_stderr);
+    assert.equal(
+      (await jobFetcher.refetchErrors('slurm', new Date(0))).detailsFetched,
+      0
+    );
+  });
 });

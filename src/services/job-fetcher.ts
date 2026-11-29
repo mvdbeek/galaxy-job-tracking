@@ -314,6 +314,30 @@ export class JobFetcherService {
     return result;
   }
 
+  /**
+   * Fetches the details of failed jobs on `runner` again, for errors stored
+   * before job_stderr and tool_stderr were kept apart. Three requests per
+   * job: the job, its first output's misc_info and its destination params.
+   */
+  async refetchErrors(
+    runner: string,
+    since: Date,
+    onProgress: (done: number, total: number) => void = (): void => {}
+  ): Promise<JobFetchResult> {
+    const result = emptyResult();
+    const jobs = await database.getErrorsWithoutToolStderr(runner, since);
+    for (const job of jobs) {
+      try {
+        await this.fetchJobDetails(job);
+        result.detailsFetched++;
+      } catch (error) {
+        result.errors.push({ jobId: job.id, error: errorMessage(error) });
+      }
+      onProgress(result.detailsFetched + result.errors.length, jobs.length);
+    }
+    return result;
+  }
+
   private async retryMissingDetails(now: Date): Promise<JobFetchResult> {
     const result = emptyResult();
     const jobs = await database.getJobsWithFailedDetails(

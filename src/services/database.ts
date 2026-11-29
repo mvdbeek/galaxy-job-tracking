@@ -122,6 +122,26 @@ export class DatabaseService {
   }
 
   /**
+   * Failed jobs on a runner whose error was stored without tool_stderr: before
+   * the streams were kept apart, or because the tool wrote none.
+   */
+  async getErrorsWithoutToolStderr(
+    runner: string,
+    since: Date
+  ): Promise<Array<{ id: string; state: string }>> {
+    return this.prisma.job.findMany({
+      where: {
+        state: 'error',
+        jobRunnerName: runner,
+        updatedTime: { gte: since },
+        jobErrors: { some: { toolStderr: null } },
+      },
+      select: { id: true, state: true },
+      orderBy: { updatedTime: 'asc' },
+    });
+  }
+
+  /**
    * Replaces whatever an earlier fetch stored for this job, so a job seen
    * again in an overlapping window is not counted twice.
    */

@@ -4,6 +4,7 @@ import { scheduler } from './services/scheduler';
 import { aggregator } from './services/aggregator';
 import { database, type QueueGroup } from './services/database';
 import { QUEUE_CURSOR } from './services/queue-snapshot';
+import { jobFetcher } from './services/job-fetcher';
 import { config, validateConfig } from './config';
 
 async function main(): Promise<void> {
@@ -75,6 +76,15 @@ async function main(): Promise<void> {
       case 'queue':
         await showQueue(args[1]);
         break;
+
+      case 'refetch-errors': {
+        if (!args[1]) {
+          console.error('Usage: npm run dev refetch-errors <runner> [since]');
+          process.exit(1);
+        }
+        await refetchErrors(args[1], args[2]);
+        break;
+      }
 
       default:
         showUsage();
@@ -363,6 +373,28 @@ async function showQueue(compareHours = '24'): Promise<void> {
   await database.disconnect();
 }
 
+async function refetchErrors(runner: string, since?: string): Promise<void> {
+  const from = since
+    ? new Date(since)
+    : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  await database.connect();
+  console.log(
+    `Fetching details again for failed jobs on ${runner} since ${from.toISOString()} stored without tool_stderr`
+  );
+  const result = await jobFetcher.refetchErrors(runner, from, (done, total) => {
+    if (done === 1 || done % 20 === 0 || done === total) {
+      console.log(`  ${done}/${total}`);
+    }
+  });
+  console.log(
+    `Refetched ${result.detailsFetched}, failed ${result.errors.length}`
+  );
+  for (const { jobId, error } of result.errors) {
+    console.log(`  ${jobId}: ${error}`);
+  }
+  await database.disconnect();
+}
+
 function showUsage(): void {
   console.log(`
 Galaxy Job Tracking System
@@ -382,6 +414,9 @@ Commands:
   empty-outputs [start] [end]    ok jobs with a 0-byte output (B2), per runner and tool
   queue [hours]                  Unfinished jobs per state and runner in the latest
                                  snapshot, against the one [hours] (default 24) earlier
+  refetch-errors <runner> [since]  Fetch details again for failed jobs on <runner>
+                                 stored without tool_stderr (default: last 30 days);
+                                 3 Galaxy requests per job
 
 Examples:
   npm run dev start
