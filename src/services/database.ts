@@ -24,6 +24,9 @@ export interface QueueGroup {
   oldestUpdateTime: Date;
   oldestCreateTime: Date;
   oldestJobId: string;
+  // Null in snapshots taken before unsubmitted jobs were counted.
+  unsubmittedJobs: number | null;
+  oldestUnsubmittedTime: Date | null;
 }
 
 export class DatabaseService {
@@ -538,6 +541,8 @@ export class DatabaseService {
         oldestUpdateTime: true,
         oldestCreateTime: true,
         oldestJobId: true,
+        unsubmittedJobs: true,
+        oldestUnsubmittedTime: true,
       },
     });
   }

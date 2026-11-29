@@ -9,7 +9,9 @@ const HOUR = 60 * 60 * 1000;
 /**
  * Unfinished jobs per state, runner and tool. A job is stale when its
  * update_time, which Galaxy sets on every state change, is older than
- * `staleBefore`.
+ * `staleBefore`. A job is unsubmitted when a handler has dispatched it to a
+ * runner (job_runner_name is set, and Galaxy marks it queued) but it has no
+ * external id, so the runner never submitted it.
  */
 export function groupUnfinishedJobs(
   jobs: GalaxyJob[],
@@ -36,6 +38,8 @@ export function groupUnfinishedJobs(
         oldestUpdateTime: updated,
         oldestCreateTime: created,
         oldestJobId: job.id,
+        unsubmittedJobs: 0,
+        oldestUnsubmittedTime: null,
         historyIds: new Set(),
       };
       groups.set(key, group);
@@ -45,6 +49,15 @@ export function groupUnfinishedJobs(
       group.staleJobs++;
     }
     group.historyIds.add(job.history_id ?? null);
+    if (runner && !job.external_id) {
+      group.unsubmittedJobs = (group.unsubmittedJobs ?? 0) + 1;
+      if (
+        !group.oldestUnsubmittedTime ||
+        updated < group.oldestUnsubmittedTime
+      ) {
+        group.oldestUnsubmittedTime = updated;
+      }
+    }
     if (updated < group.oldestUpdateTime) {
       group.oldestUpdateTime = updated;
       group.oldestJobId = job.id;

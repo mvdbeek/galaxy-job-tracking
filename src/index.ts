@@ -241,28 +241,18 @@ function age(since: Date, now: Date): string {
   return hours < 48 ? `${hours.toFixed(1)} h` : `${(hours / 24).toFixed(1)} d`;
 }
 
-function totalsByStateAndRunner(
-  groups: QueueGroup[]
-): Map<
-  string,
-  {
-    state: string;
-    runner: string | null;
-    jobs: number;
-    stale: number;
-    oldest: Date;
-  }
-> {
-  const totals = new Map<
-    string,
-    {
-      state: string;
-      runner: string | null;
-      jobs: number;
-      stale: number;
-      oldest: Date;
-    }
-  >();
+interface QueueTotal {
+  state: string;
+  runner: string | null;
+  jobs: number;
+  stale: number;
+  oldest: Date;
+  unsubmitted: number | null;
+  oldestUnsubmitted: Date | null;
+}
+
+function totalsByStateAndRunner(groups: QueueGroup[]): Map<string, QueueTotal> {
+  const totals = new Map<string, QueueTotal>();
   for (const group of groups) {
     const key = `${group.state}\t${group.runner}`;
     const total = totals.get(key);
@@ -273,13 +263,25 @@ function totalsByStateAndRunner(
         jobs: group.jobs,
         stale: group.staleJobs,
         oldest: group.oldestUpdateTime,
+        unsubmitted: group.unsubmittedJobs,
+        oldestUnsubmitted: group.oldestUnsubmittedTime,
       });
-    } else {
-      total.jobs += group.jobs;
-      total.stale += group.staleJobs;
-      if (group.oldestUpdateTime < total.oldest) {
-        total.oldest = group.oldestUpdateTime;
-      }
+      continue;
+    }
+    total.jobs += group.jobs;
+    total.stale += group.staleJobs;
+    if (group.oldestUpdateTime < total.oldest) {
+      total.oldest = group.oldestUpdateTime;
+    }
+    if (group.unsubmittedJobs !== null) {
+      total.unsubmitted = (total.unsubmitted ?? 0) + group.unsubmittedJobs;
+    }
+    if (
+      group.oldestUnsubmittedTime &&
+      (!total.oldestUnsubmitted ||
+        group.oldestUnsubmittedTime < total.oldestUnsubmitted)
+    ) {
+      total.oldestUnsubmitted = group.oldestUnsubmittedTime;
     }
   }
   return totals;
@@ -310,7 +312,7 @@ async function showQueue(compareHours = '24'): Promise<void> {
   );
   console.log('='.repeat(80));
   console.log(
-    `${'state'.padEnd(10)} ${'runner'.padEnd(24)} ${'jobs'.padStart(7)} ${'before'.padStart(7)} ${'stale'.padStart(7)} ${'oldest in state'.padStart(16)}`
+    `${'state'.padEnd(10)} ${'runner'.padEnd(24)} ${'jobs'.padStart(7)} ${'before'.padStart(7)} ${'stale'.padStart(7)} ${'oldest in state'.padStart(16)} ${'unsubmitted'.padStart(12)} ${'oldest'.padStart(8)}`
   );
   const rows = Array.from(totalsByStateAndRunner(groups).entries()).sort(
     ([, a], [, b]) => a.state.localeCompare(b.state) || b.jobs - a.jobs
@@ -318,7 +320,26 @@ async function showQueue(compareHours = '24'): Promise<void> {
   for (const [key, row] of rows) {
     const before = earlier.get(key)?.jobs ?? 0;
     console.log(
-      `${row.state.padEnd(10)} ${String(row.runner).padEnd(24)} ${String(row.jobs).padStart(7)} ${String(before).padStart(7)} ${String(row.stale).padStart(7)} ${age(row.oldest, takenAt).padStart(16)}`
+      `${row.state.padEnd(10)} ${String(row.runner).padEnd(24)} ${String(row.jobs).padStart(7)} ${String(before).padStart(7)} ${String(row.stale).padStart(7)} ${age(row.oldest, takenAt).padStart(16)} ${String(row.unsubmitted ?? '-').padStart(12)} ${(row.oldestUnsubmitted ? age(row.oldestUnsubmitted, takenAt) : '').padStart(8)}`
+    );
+  }
+
+  // Dispatched to a runner but never submitted to it: a stuck runner or
+  // handler, as on 11-27 when Celery starvation blocked Pulsar submission.
+  const unsubmitted = groups
+    .filter((group) => group.oldestUnsubmittedTime !== null)
+    .sort(
+      (a, b) =>
+        a.oldestUnsubmittedTime!.getTime() - b.oldestUnsubmittedTime!.getTime()
+    )
+    .slice(0, 20);
+  if (unsubmitted.length > 0) {
+    console.log('\nDispatched to a runner but not submitted, oldest first');
+  }
+  for (const group of unsubmitted) {
+    console.log(`${group.toolId}`);
+    console.log(
+      `   ${group.state} on ${group.runner}: ${group.unsubmittedJobs} of ${group.jobs} jobs, oldest ${age(group.oldestUnsubmittedTime!, takenAt)} in state`
     );
   }
 

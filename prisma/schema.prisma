@@ -166,6 +166,12 @@ model QueueSnapshot {
   oldestCreateTime DateTime @map("oldest_create_time")
   // The job with the oldest update_time, to look up on Galaxy.
   oldestJobId      String   @map("oldest_job_id")
+  // Jobs a handler dispatched to a runner that have no external id yet, i.e.
+  // were never submitted to it (Grafana's "dispatched and not submitted"),
+  // and the oldest update_time among them. Null in snapshots taken before
+  // this was counted.
+  unsubmittedJobs       Int?      @map("unsubmitted_jobs")
+  oldestUnsubmittedTime DateTime? @map("oldest_unsubmitted_time")
 
   @@map("queue_snapshots")
   @@index([takenAt])

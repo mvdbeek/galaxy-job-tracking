@@ -35,10 +35,13 @@ const backlog = [
     job_runner_name: 'expanse',
     history_id: 'h1',
   }),
+  // Dispatched to expanse but never submitted: no external id, like the
+  // jobs stuck on 11-27 while Celery starvation blocked Pulsar submission.
   job(2, '2026-11-20T12:00:00', 'queued', {
     tool_id: 'gtdbtk',
     job_runner_name: 'expanse',
     history_id: 'h1',
+    external_id: null,
   }),
   job(3, '2026-11-28T08:30:00', 'queued', {
     tool_id: 'gtdbtk',
@@ -53,6 +56,7 @@ const backlog = [
   job(5, '2026-11-28T08:59:00', 'new', {
     tool_id: 'cat1',
     job_runner_name: null,
+    external_id: null,
   }),
 ];
 const now = new Date('2026-11-28T09:00:00Z');
@@ -75,13 +79,19 @@ describe('groupUnfinishedJobs', () => {
       oldestUpdateTime: new Date('2026-11-08T06:50:00Z'),
       oldestCreateTime: new Date('2026-11-08T06:47:03Z'),
       oldestJobId: backlog[0].id,
+      unsubmittedJobs: 1,
+      oldestUnsubmittedTime: new Date('2026-11-20T12:00:00Z'),
     });
+    // A job no handler has dispatched yet has no external id either, but is
+    // not unsubmitted.
     assert.deepEqual(
-      groups.map((g) => [g.state, g.runner, g.jobs, g.staleJobs]).sort(),
+      groups
+        .map((g) => [g.state, g.runner, g.jobs, g.staleJobs, g.unsubmittedJobs])
+        .sort(),
       [
-        ['new', null, 1, 0],
-        ['queued', 'expanse', 3, 2],
-        ['running', 'jetstream2', 1, 0],
+        ['new', null, 1, 0, 0],
+        ['queued', 'expanse', 3, 2, 1],
+        ['running', 'jetstream2', 1, 0, 0],
       ]
     );
   });
@@ -122,9 +132,12 @@ describe('QueueSnapshotService.takeSnapshot', () => {
     assert.deepEqual(await database.getLastProcessedTime(QUEUE_CURSOR), now);
     const stored = await database.getQueueGroups(now);
     assert.equal(stored.length, 3);
-    assert.equal(
-      stored.find((g) => g.runner === 'expanse')?.oldestJobId,
-      backlog[0].id
+    const expanse = stored.find((g) => g.runner === 'expanse');
+    assert.equal(expanse?.oldestJobId, backlog[0].id);
+    assert.equal(expanse?.unsubmittedJobs, 1);
+    assert.deepEqual(
+      expanse?.oldestUnsubmittedTime,
+      new Date('2026-11-20T12:00:00Z')
     );
     assert.equal(
       await queueSnapshot.isDue(new Date('2026-11-28T09:59:00Z')),
