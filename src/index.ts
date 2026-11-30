@@ -2,8 +2,10 @@
 
 import { scheduler } from './services/scheduler';
 import { aggregator } from './services/aggregator';
-import { database } from './services/database';
-import { validateConfig } from './config';
+import { database, type QueueGroup } from './services/database';
+import { QUEUE_CURSOR } from './services/queue-snapshot';
+import { jobFetcher } from './services/job-fetcher';
+import { config, validateConfig } from './config';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -19,19 +21,23 @@ async function main(): Promise<void> {
   try {
     switch (command) {
       case 'start':
+        // SIGTERM is what systemd sends on stop. Registered first, because the
+        // first run can spend hours on the initial lookback.
+        for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+          process.on(signal, async () => {
+            console.log(`\nReceived ${signal}, shutting down gracefully...`);
+            await scheduler.stop();
+            process.exit(0);
+          });
+        }
         await scheduler.start();
-        process.on('SIGINT', async () => {
-          console.log('\nReceived SIGINT, shutting down gracefully...');
-          await scheduler.stop();
-          process.exit(0);
-        });
         break;
 
       case 'run-once':
         await scheduler.runOnce();
         break;
 
-      case 'backfill':
+      case 'backfill': {
         const startDate = args[1];
         const endDate = args[2];
         if (!startDate || !endDate) {
@@ -41,6 +47,7 @@ async function main(): Promise<void> {
         }
         await scheduler.backfill(startDate, endDate);
         break;
+      }
 
       case 'stats':
         await showStats(args[1], args[2]);
@@ -57,6 +64,27 @@ async function main(): Promise<void> {
       case 'destinations':
         await showDestinationStats(args[1], args[2]);
         break;
+
+      case 'runners':
+        await showRunnerStats(args[1], args[2]);
+        break;
+
+      case 'empty-outputs':
+        await showEmptyOutputs(args[1], args[2]);
+        break;
+
+      case 'queue':
+        await showQueue(args[1]);
+        break;
+
+      case 'refetch-errors': {
+        if (!args[1]) {
+          console.error('Usage: npm run dev refetch-errors <runner> [since]');
+          process.exit(1);
+        }
+        await refetchErrors(args[1], args[2]);
+        break;
+      }
 
       default:
         showUsage();
@@ -157,6 +185,216 @@ async function showDestinationStats(startDate?: string, endDate?: string): Promi
   await database.disconnect();
 }
 
+function dateRange(startDate?: string, endDate?: string): [Date, Date] {
+  const end = endDate ? new Date(endDate) : new Date();
+  const start = startDate
+    ? new Date(startDate)
+    : new Date(end.getTime() - 24 * 60 * 60 * 1000);
+  return [start, end];
+}
+
+async function showRunnerStats(
+  startDate?: string,
+  endDate?: string
+): Promise<void> {
+  const [start, end] = dateRange(startDate, endDate);
+  await database.connect();
+
+  console.log(
+    `\nJobs by runner, finished ${start.toISOString()} to ${end.toISOString()}`
+  );
+  console.log('='.repeat(80));
+  console.log(
+    `${'runner'.padEnd(30)} ${'state'.padEnd(12)} ${'jobs'.padStart(8)} ${'detailed'.padStart(9)}`
+  );
+  for (const row of await database.getRunnerSummary(start, end)) {
+    console.log(
+      `${String(row.runner).padEnd(30)} ${row.state.padEnd(12)} ${String(row.jobs).padStart(8)} ${String(row.detailed).padStart(9)}`
+    );
+  }
+
+  await database.disconnect();
+}
+
+async function showEmptyOutputs(
+  startDate?: string,
+  endDate?: string
+): Promise<void> {
+  const [start, end] = dateRange(startDate, endDate);
+  await database.connect();
+
+  console.log(
+    `\nTool outputs that were 0 bytes in an ok job, finished ${start.toISOString()} to ${end.toISOString()}`
+  );
+  console.log('='.repeat(80));
+  const rows = await database.getEmptyOutputSummary(start, end);
+  if (rows.length === 0) {
+    console.log('None among the jobs whose outputs were sized.');
+  }
+  let previous = '';
+  for (const row of rows) {
+    const output = `${row.toolId}  ${row.output}`;
+    if (output !== previous) {
+      console.log(output);
+      previous = output;
+    }
+    console.log(
+      `   ${row.runner}: empty in ${row.emptyJobs} of ${row.sizedJobs} sized jobs`
+    );
+  }
+
+  await database.disconnect();
+}
+
+function age(since: Date, now: Date): string {
+  const hours = (now.getTime() - since.getTime()) / (60 * 60 * 1000);
+  return hours < 48 ? `${hours.toFixed(1)} h` : `${(hours / 24).toFixed(1)} d`;
+}
+
+interface QueueTotal {
+  state: string;
+  runner: string | null;
+  jobs: number;
+  stale: number;
+  oldest: Date;
+  unsubmitted: number | null;
+  oldestUnsubmitted: Date | null;
+}
+
+function totalsByStateAndRunner(groups: QueueGroup[]): Map<string, QueueTotal> {
+  const totals = new Map<string, QueueTotal>();
+  for (const group of groups) {
+    const key = `${group.state}\t${group.runner}`;
+    const total = totals.get(key);
+    if (!total) {
+      totals.set(key, {
+        state: group.state,
+        runner: group.runner,
+        jobs: group.jobs,
+        stale: group.staleJobs,
+        oldest: group.oldestUpdateTime,
+        unsubmitted: group.unsubmittedJobs,
+        oldestUnsubmitted: group.oldestUnsubmittedTime,
+      });
+      continue;
+    }
+    total.jobs += group.jobs;
+    total.stale += group.staleJobs;
+    if (group.oldestUpdateTime < total.oldest) {
+      total.oldest = group.oldestUpdateTime;
+    }
+    if (group.unsubmittedJobs !== null) {
+      total.unsubmitted = (total.unsubmitted ?? 0) + group.unsubmittedJobs;
+    }
+    if (
+      group.oldestUnsubmittedTime &&
+      (!total.oldestUnsubmitted ||
+        group.oldestUnsubmittedTime < total.oldestUnsubmitted)
+    ) {
+      total.oldestUnsubmitted = group.oldestUnsubmittedTime;
+    }
+  }
+  return totals;
+}
+
+async function showQueue(compareHours = '24'): Promise<void> {
+  await database.connect();
+
+  // The cursor, not the newest rows: a snapshot that found no unfinished
+  // jobs stores none.
+  const takenAt = await database.getLastProcessedTime(QUEUE_CURSOR);
+  if (!takenAt) {
+    console.log('No queue snapshot yet.');
+    await database.disconnect();
+    return;
+  }
+  const groups = await database.getQueueGroups(takenAt);
+  const earlierAt = await database.getQueueSnapshotTime(
+    new Date(takenAt.getTime() - Number(compareHours) * 60 * 60 * 1000)
+  );
+  const earlier = totalsByStateAndRunner(
+    earlierAt ? await database.getQueueGroups(earlierAt) : []
+  );
+
+  console.log(
+    `\nUnfinished jobs at ${takenAt.toISOString()}` +
+      (earlierAt ? `, against ${earlierAt.toISOString()}` : '')
+  );
+  console.log('='.repeat(80));
+  console.log(
+    `${'state'.padEnd(10)} ${'runner'.padEnd(24)} ${'jobs'.padStart(7)} ${'before'.padStart(7)} ${'stale'.padStart(7)} ${'oldest in state'.padStart(16)} ${'unsubmitted'.padStart(12)} ${'oldest'.padStart(8)}`
+  );
+  const rows = Array.from(totalsByStateAndRunner(groups).entries()).sort(
+    ([, a], [, b]) => a.state.localeCompare(b.state) || b.jobs - a.jobs
+  );
+  for (const [key, row] of rows) {
+    const before = earlier.get(key)?.jobs ?? 0;
+    console.log(
+      `${row.state.padEnd(10)} ${String(row.runner).padEnd(24)} ${String(row.jobs).padStart(7)} ${String(before).padStart(7)} ${String(row.stale).padStart(7)} ${age(row.oldest, takenAt).padStart(16)} ${String(row.unsubmitted ?? '-').padStart(12)} ${(row.oldestUnsubmitted ? age(row.oldestUnsubmitted, takenAt) : '').padStart(8)}`
+    );
+  }
+
+  // Dispatched to a runner but never handed over to it: stuck in Galaxy, as
+  // on 11-27 when Celery starvation blocked Pulsar submission.
+  const unsubmitted = groups
+    .filter((group) => group.oldestUnsubmittedTime !== null)
+    .sort(
+      (a, b) =>
+        a.oldestUnsubmittedTime!.getTime() - b.oldestUnsubmittedTime!.getTime()
+    )
+    .slice(0, 20);
+  if (unsubmitted.length > 0) {
+    console.log('\nDispatched to a runner but not submitted, oldest first');
+  }
+  for (const group of unsubmitted) {
+    console.log(`${group.toolId}`);
+    console.log(
+      `   ${group.state} on ${group.runner}: ${group.unsubmittedJobs} of ${group.jobs} jobs, oldest ${age(group.oldestUnsubmittedTime!, takenAt)} in state`
+    );
+  }
+
+  const stale = groups
+    .filter((group) => group.staleJobs > 0)
+    .sort((a, b) => b.staleJobs - a.staleJobs)
+    .slice(0, 20);
+  console.log(
+    `\nTools with jobs in their state for over ${config.queue.staleHours} h, most first`
+  );
+  if (stale.length === 0) {
+    console.log('None.');
+  }
+  for (const group of stale) {
+    console.log(`${group.toolId}`);
+    console.log(
+      `   ${group.state} ${group.runner ? `on ${group.runner}` : '(not yet dispatched)'}: ${group.staleJobs} of ${group.jobs} jobs, ${group.histories} histories, oldest ${age(group.oldestUpdateTime, takenAt)} in state (created ${age(group.oldestCreateTime, takenAt)} ago), job ${group.oldestJobId}`
+    );
+  }
+
+  await database.disconnect();
+}
+
+async function refetchErrors(runner: string, since?: string): Promise<void> {
+  const from = since
+    ? new Date(since)
+    : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  await database.connect();
+  console.log(
+    `Fetching details again for failed jobs on ${runner} since ${from.toISOString()} stored without tool_stderr`
+  );
+  const result = await jobFetcher.refetchErrors(runner, from, (done, total) => {
+    if (done === 1 || done % 20 === 0 || done === total) {
+      console.log(`  ${done}/${total}`);
+    }
+  });
+  console.log(
+    `Refetched ${result.detailsFetched}, failed ${result.errors.length}`
+  );
+  for (const { jobId, error } of result.errors) {
+    console.log(`  ${jobId}: ${error}`);
+  }
+  await database.disconnect();
+}
+
 function showUsage(): void {
   console.log(`
 Galaxy Job Tracking System
@@ -172,6 +410,13 @@ Commands:
   top-errors [start] [end]       Show top failing tools
   handlers [start] [end]         Show handler performance statistics
   destinations [start] [end]     Show destination performance statistics
+  runners [start] [end]          Jobs per runner and state, and how many got details
+  empty-outputs [start] [end]    ok jobs with a 0-byte output (B2), per runner and tool
+  queue [hours]                  Unfinished jobs per state and runner in the latest
+                                 snapshot, against the one [hours] (default 24) earlier
+  refetch-errors <runner> [since]  Fetch details again for failed jobs on <runner>
+                                 stored without tool_stderr (default: last 30 days);
+                                 3 Galaxy requests per job
 
 Examples:
   npm run dev start
@@ -184,10 +429,19 @@ Examples:
 
 Environment Variables:
   GALAXY_URL                     Galaxy instance URL (required)
-  GALAXY_API_KEY                 Galaxy API key (required)
-  DATABASE_URL                   PostgreSQL connection string (required)
-  POLL_INTERVAL_HOURS           Job polling interval in hours (default: 1)
-  LOOKBACK_HOURS                Time window for job fetching (default: 1)
+  GALAXY_API_KEY                 Galaxy admin API key
+  GALAXY_API_KEY_FILE            File holding the key, instead of GALAXY_API_KEY
+  DATABASE_URL                   SQLite URL, e.g. file:./galaxy-job-tracking.db
+  POLL_INTERVAL_MINUTES         Job polling interval in minutes (default: 60)
+  LOOKBACK_HOURS                How far back the first fetch goes (default: 1)
+  FETCH_CHUNK_MINUTES           Cursor advances after each chunk (default: 60)
+  DETAIL_RUNNER_PREFIXES        Comma-separated; also fetch details (and output
+                                sizes) for ok jobs on these runners
+  QUEUE_SNAPSHOT_MINUTES        Count unfinished jobs this often, after a poll
+                                (default: 60; 0 turns it off)
+  QUEUE_STATES                  States counted (default: new,queued,running)
+  QUEUE_STALE_HOURS             In its state this long counts as stale (default: 24)
+  QUEUE_LOOKBACK_DAYS           Ignore jobs not updated for longer (default: 365)
 `);
 }
 

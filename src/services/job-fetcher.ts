@@ -2,180 +2,389 @@ import {
   galaxyClient,
   type GalaxyJob,
   type GalaxyJobDetails,
+  type GalaxyJobMetric,
 } from './galaxy-client';
-import { database } from './database';
+import { database, type JobOutputRecord } from './database';
 import { config } from '../config';
+import { categorizeError, extractErrorMessage } from './error-classifier';
+import { planWindows } from './job-windows';
+import { parseGalaxyDateTime } from '../utils/galaxy-time';
+import { DISCOVERED_OUTPUT_PREFIX } from '../utils/output-name';
+
+const CURSOR = 'job-fetcher';
+const MINUTE = 60 * 1000;
+// Upserts and lookups go to the database in batches of this many jobs.
+const BATCH_SIZE = 500;
+// Jobs whose details failed to load are retried for this long.
+const DETAIL_RETRY_MS = 7 * 24 * 60 * MINUTE;
+const DETAIL_RETRY_BATCH = 200;
+// Empty outputs this recent get compared, a few tools per run.
+const COMPARE_SINCE_MS = 7 * 24 * 60 * MINUTE;
+const COMPARE_TOOLS_PER_RUN = 5;
 
 export interface JobFetchResult {
   totalJobsFetched: number;
   errorJobsFound: number;
   newJobsProcessed: number;
+  detailsFetched: number;
+  comparedJobs: number;
+  // Failed jobs that never got a runner, stored without their details.
+  undispatchedSkipped: number;
   errors: Array<{ jobId: string; error: string }>;
 }
 
+function emptyResult(): JobFetchResult {
+  return {
+    totalJobsFetched: 0,
+    errorJobsFound: 0,
+    newJobsProcessed: 0,
+    detailsFetched: 0,
+    comparedJobs: 0,
+    undispatchedSkipped: 0,
+    errors: [],
+  };
+}
+
+function addResult(total: JobFetchResult, part: JobFetchResult): void {
+  total.totalJobsFetched += part.totalJobsFetched;
+  total.errorJobsFound += part.errorJobsFound;
+  total.newJobsProcessed += part.newJobsProcessed;
+  total.detailsFetched += part.detailsFetched;
+  total.comparedJobs += part.comparedJobs;
+  total.undispatchedSkipped += part.undispatchedSkipped;
+  total.errors.push(...part.errors);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Unknown error';
+}
+
+function epochMetric(metrics: GalaxyJobMetric[], name: string): Date | null {
+  const metric = metrics.find((m) => m.plugin === 'core' && m.name === name);
+  const seconds = metric ? Number(metric.raw_value) : NaN;
+  return isNaN(seconds) ? null : new Date(seconds * 1000);
+}
+
+type OutputRef = { id: string; src: string };
+
+// Dataset id to output name, declared outputs before discovered ones, so a
+// capped job still sizes the outputs its tool declares. Library datasets and
+// collections, which have no dataset ref, are skipped.
+function datasetOutputs(
+  outputs: Array<[string, OutputRef | undefined]>
+): Map<string, string> {
+  const sorted = outputs
+    .filter((entry): entry is [string, OutputRef] => entry[1]?.src === 'hda')
+    .sort(
+      ([a], [b]) =>
+        Number(a.startsWith(DISCOVERED_OUTPUT_PREFIX)) -
+        Number(b.startsWith(DISCOVERED_OUTPUT_PREFIX))
+    );
+  const names = new Map<string, string>();
+  for (const [name, output] of sorted) {
+    if (!names.has(output.id)) {
+      names.set(output.id, name);
+    }
+  }
+  return names;
+}
+
 export class JobFetcherService {
+  private inDetailScope(
+    job: Pick<GalaxyJob, 'state' | 'job_runner_name'>
+  ): boolean {
+    const runner = job.job_runner_name ?? '';
+    return (
+      job.state === 'error' ||
+      (job.state === 'ok' &&
+        config.details.runnerPrefixes.some((prefix) =>
+          runner.startsWith(prefix)
+        ))
+    );
+  }
+
+  /**
+   * Fetches from the stored cursor up to now minus the settle lag, one chunk
+   * at a time. The cursor moves past a chunk only once all its jobs are
+   * stored, so a failed run is picked up again by the next one.
+   */
+  async fetchNewJobs(now: Date = new Date()): Promise<JobFetchResult> {
+    const result = emptyResult();
+    const cursor = await database.getLastProcessedTime(CURSOR);
+    const windows = planWindows(cursor, now, {
+      settleLagMs: config.polling.settleLagMinutes * MINUTE,
+      overlapMs: config.polling.overlapMinutes * MINUTE,
+      chunkMs: config.polling.chunkMinutes * MINUTE,
+      initialLookbackMs: config.polling.lookbackHours * 60 * MINUTE,
+    });
+
+    for (const window of windows) {
+      try {
+        addResult(
+          result,
+          await this.fetchJobsForTimeWindow(window.start, window.end)
+        );
+      } catch (error) {
+        console.error(
+          `Stopping at ${window.start.toISOString()}, cursor not advanced:`,
+          errorMessage(error)
+        );
+        result.errors.push({ jobId: 'N/A', error: errorMessage(error) });
+        break;
+      }
+      await database.updateLastProcessedTime(CURSOR, window.end);
+    }
+
+    addResult(result, await this.retryMissingDetails(now));
+    addResult(result, await this.compareEmptyOutputs(now));
+    return result;
+  }
+
+  /**
+   * Stores every terminal job updated in [startTime, endTime]. Throws if the
+   * listing or storing fails; a failed detail call is recorded and retried
+   * later by retryMissingDetails.
+   */
   async fetchJobsForTimeWindow(
     startTime: Date,
     endTime: Date
   ): Promise<JobFetchResult> {
-    const result: JobFetchResult = {
-      totalJobsFetched: 0,
-      errorJobsFound: 0,
-      newJobsProcessed: 0,
-      errors: [],
-    };
+    const result = emptyResult();
+    const jobs = await galaxyClient.getTerminalJobsForTimeRange(
+      startTime,
+      endTime
+    );
 
-    try {
-      const jobs = await galaxyClient.getTerminalJobsForTimeRange(
-        startTime,
-        endTime
-      );
+    result.totalJobsFetched = jobs.length;
+    // Tools whose undispatched failures already had details fetched in this
+    // window; see the comment where it is used.
+    const sampledUndispatched = new Set<string>();
+    console.log(
+      `Fetched ${jobs.length} terminal jobs for time window ${startTime.toISOString()} to ${endTime.toISOString()}`
+    );
 
-      result.totalJobsFetched = jobs.length;
-      console.log(
-        `Fetched ${jobs.length} terminal jobs for time window ${startTime.toISOString()} to ${endTime.toISOString()}`
-      );
+    for (let i = 0; i < jobs.length; i += BATCH_SIZE) {
+      const batch = jobs.slice(i, i + BATCH_SIZE);
+      const stored = await database.getStoredJobs(batch.map((job) => job.id));
+      await database.upsertJobs(batch);
+      result.newJobsProcessed += batch.length;
 
-      for (const job of jobs) {
-        try {
-          await database.upsertJob(job);
-          result.newJobsProcessed++;
-
-          if (job.state === 'error') {
-            result.errorJobsFound++;
-            await this.processErrorJob(job);
+      for (const job of batch) {
+        if (job.state === 'error') {
+          result.errorJobsFound++;
+        }
+        const previous = stored.get(job.id);
+        const unchanged =
+          previous?.detailsFetchedAt &&
+          previous.state === job.state &&
+          previous.updatedTime.getTime() ===
+            parseGalaxyDateTime(job.update_time).getTime();
+        if (!this.inDetailScope(job) || unchanged) {
+          continue;
+        }
+        // A job that failed before a handler gave it a runner (a TPV fail
+        // rule, a deleted input) never ran: there is no stderr, metrics or
+        // destination. A fail rule can fail thousands of jobs at once, so
+        // fetch the message of one per tool per window and store the rest
+        // as not dispatched, without requests.
+        const dispatched = Boolean(job.job_runner_name);
+        if (job.state === 'error' && !dispatched) {
+          if (sampledUndispatched.has(job.tool_id)) {
+            await database.storeUndispatchedError(job.id);
+            result.undispatchedSkipped++;
+            continue;
           }
+          sampledUndispatched.add(job.tool_id);
+        }
+        try {
+          await this.fetchJobDetails(job, { withDestination: dispatched });
+          result.detailsFetched++;
         } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : 'Unknown error';
-          result.errors.push({
-            jobId: job.id,
-            error: errorMessage,
-          });
-          console.error(`Error processing job ${job.id}:`, errorMessage);
+          result.errors.push({ jobId: job.id, error: errorMessage(error) });
+          await database.recordDetailsFailure(job.id, errorMessage(error));
+          console.error(
+            `Failed to fetch details for job ${job.id}:`,
+            errorMessage(error)
+          );
         }
       }
-
-      await database.updateLastProcessedTime('job-fetcher', endTime);
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      console.error('Error fetching jobs:', errorMessage);
-      result.errors.push({ jobId: 'N/A', error: errorMessage });
     }
 
     return result;
   }
 
-  private async processErrorJob(job: GalaxyJob): Promise<void> {
-    try {
-      const jobDetails = await galaxyClient.getJobDetails(job.id);
-      await this.storeJobErrorData(jobDetails);
+  private async fetchJobDetails(
+    job: Pick<GalaxyJob, 'id' | 'state'>,
+    { withDestination = true } = {}
+  ): Promise<void> {
+    const response = await galaxyClient.getJobDetails(job.id);
+    const details = {
+      ...response,
+      info: job.state === 'error' ? await this.failureMessage(response) : null,
+    };
+    const destinationParams = withDestination
+      ? await galaxyClient.getJobDestinationParams(job.id)
+      : null;
+    const metrics = details.job_metrics ?? [];
+    const outputIds = datasetOutputs(Object.entries(details.outputs ?? {}));
+    const outputs = job.state === 'ok' ? await this.outputSizes(outputIds) : [];
 
-      if (jobDetails.job_metrics && jobDetails.job_metrics.length > 0) {
-        await database.storeJobMetrics(job.id, jobDetails.job_metrics);
-      }
-    } catch (error) {
-      console.error(`Failed to fetch details for error job ${job.id}:`, error);
-    }
+    await database.storeJobDetails(job.id, {
+      info: details.info,
+      destinationParams,
+      runStartTime: epochMetric(metrics, 'start_epoch'),
+      runEndTime: epochMetric(metrics, 'end_epoch'),
+      metrics,
+      outputCount: outputIds.size,
+      outputs,
+      error:
+        job.state === 'error'
+          ? {
+              jobStderr: details.job_stderr || null,
+              jobStdout: details.job_stdout || null,
+              toolStderr: details.tool_stderr || null,
+              toolStdout: details.tool_stdout || null,
+              errorType: categorizeError(details),
+              errorMessage: extractErrorMessage(details),
+            }
+          : null,
+    });
   }
 
-  private async storeJobErrorData(jobDetails: GalaxyJobDetails): Promise<void> {
-    const errorType = this.categorizeError(jobDetails);
-    const errorMessage = this.extractErrorMessage(jobDetails);
-
-    await database.storeJobError(
-      jobDetails.id,
-      jobDetails.job_stderr || jobDetails.tool_stderr,
-      jobDetails.job_stdout || jobDetails.tool_stdout,
-      errorType,
-      errorMessage
+  // No job endpoint returns job.info; a failed job's outputs carry it.
+  private async failureMessage(
+    details: GalaxyJobDetails
+  ): Promise<string | null> {
+    const output = Object.values(details.outputs ?? {}).find(
+      (o) => o.src === 'hda'
     );
+    return output ? galaxyClient.getDatasetMiscInfo(output.id) : null;
   }
 
-  private categorizeError(jobDetails: GalaxyJobDetails): string {
-    const stderr = jobDetails.job_stderr || jobDetails.tool_stderr || '';
-    const traceback = jobDetails.traceback || '';
-    const jobMessages = jobDetails.job_messages || [];
-
-    if (traceback.includes('MemoryError') || stderr.includes('out of memory')) {
-      return 'memory_error';
+  /**
+   * Sizes of an ok job's output datasets, for the 0-byte-output check: one
+   * request per output, for at most config.details.maxOutputs of them.
+   */
+  private async outputSizes(
+    outputIds: Map<string, string>
+  ): Promise<JobOutputRecord[]> {
+    const records: JobOutputRecord[] = [];
+    for (const [id, name] of Array.from(outputIds).slice(
+      0,
+      config.details.maxOutputs
+    )) {
+      const dataset = await galaxyClient.getDatasetSummary(id);
+      records.push({
+        datasetId: id,
+        name,
+        fileSize: dataset.file_size ?? null,
+        state: dataset.state ?? null,
+        extension: dataset.extension ?? null,
+        deleted: dataset.deleted ?? false,
+        purged: dataset.purged ?? false,
+      });
     }
-
-    if (traceback.includes('TimeoutError') || stderr.includes('timeout')) {
-      return 'timeout_error';
-    }
-
-    if (stderr.includes('No such file') || stderr.includes('File not found')) {
-      return 'file_not_found';
-    }
-
-    if (jobDetails.exit_code && jobDetails.exit_code !== 0) {
-      return `exit_code_${jobDetails.exit_code}`;
-    }
-
-    if (jobMessages.some((msg) => msg.error_level > 0)) {
-      return 'job_message_error';
-    }
-
-    if (stderr.includes('Permission denied')) {
-      return 'permission_error';
-    }
-
-    return 'unknown_error';
+    return records;
   }
 
-  private extractErrorMessage(jobDetails: GalaxyJobDetails): string {
-    const stderr = jobDetails.job_stderr || jobDetails.tool_stderr || '';
-    const traceback = jobDetails.traceback || '';
-    const jobMessages = jobDetails.job_messages || [];
-
-    if (traceback) {
-      const lines = traceback.split('\n');
-      const lastLine = lines[lines.length - 1]?.trim();
-      if (lastLine) return lastLine;
+  /**
+   * An empty output on a detail runner may be normal for its tool. Sizes the
+   * outputs of the same tool's recent ok jobs on other runners, up to
+   * config.details.compareJobs per tool, so getEmptyOutputSummary can show
+   * whether they come out empty there too. Costs one request per compared
+   * job plus one per output, and nothing while no output is empty.
+   */
+  private async compareEmptyOutputs(now: Date): Promise<JobFetchResult> {
+    const result = emptyResult();
+    const prefixes = config.details.runnerPrefixes;
+    if (prefixes.length === 0) {
+      return result;
     }
-
-    if (stderr) {
-      const lines = stderr.split('\n').filter((line) => line.trim());
-      const errorLines = lines.filter(
-        (line) =>
-          line.toLowerCase().includes('error') ||
-          line.toLowerCase().includes('exception') ||
-          line.toLowerCase().includes('failed')
+    const tools = await database.getToolsWithEmptyOutputs(
+      new Date(now.getTime() - COMPARE_SINCE_MS),
+      prefixes
+    );
+    for (const toolId of tools.slice(0, COMPARE_TOOLS_PER_RUN)) {
+      const jobIds = await database.getJobsToCompare(
+        toolId,
+        prefixes,
+        config.details.compareJobs
       );
-      if (errorLines.length > 0) return errorLines[0];
-      if (lines.length > 0) return lines[lines.length - 1];
+      for (const jobId of jobIds) {
+        try {
+          const outputs = datasetOutputs(
+            (await galaxyClient.getJobOutputs(jobId)).map((output) => [
+              output.name,
+              output.dataset,
+            ])
+          );
+          await database.storeJobOutputs(
+            jobId,
+            outputs.size,
+            await this.outputSizes(outputs)
+          );
+          result.comparedJobs++;
+        } catch (error) {
+          result.errors.push({ jobId, error: errorMessage(error) });
+          console.error(
+            `Failed to size outputs of job ${jobId} for comparison:`,
+            errorMessage(error)
+          );
+        }
+      }
     }
-
-    const errorMessages = jobMessages.filter((msg) => msg.error_level > 0);
-    if (errorMessages.length > 0) {
-      return errorMessages[0].desc;
-    }
-
-    return `Job failed with exit code ${jobDetails.exit_code || 'unknown'}`;
+    return result;
   }
 
-  async fetchLastHourJobs(): Promise<JobFetchResult> {
-    const endTime = new Date();
-    const startTime = new Date(
-      endTime.getTime() - config.polling.lookbackHours * 60 * 60 * 1000
+  /**
+   * Fetches the details of failed jobs on `runner` again, for errors stored
+   * before job_stderr and tool_stderr were kept apart. Three requests per
+   * job: the job, its first output's misc_info and its destination params.
+   */
+  async refetchErrors(
+    runner: string,
+    since: Date,
+    onProgress: (done: number, total: number) => void = (): void => {}
+  ): Promise<JobFetchResult> {
+    const result = emptyResult();
+    const jobs = await database.getErrorsWithoutToolStderr(runner, since);
+    for (const job of jobs) {
+      try {
+        await this.fetchJobDetails(job);
+        result.detailsFetched++;
+      } catch (error) {
+        result.errors.push({ jobId: job.id, error: errorMessage(error) });
+      }
+      onProgress(result.detailsFetched + result.errors.length, jobs.length);
+    }
+    return result;
+  }
+
+  private async retryMissingDetails(now: Date): Promise<JobFetchResult> {
+    const result = emptyResult();
+    const jobs = await database.getJobsWithFailedDetails(
+      new Date(now.getTime() - DETAIL_RETRY_MS),
+      DETAIL_RETRY_BATCH
     );
-
-    return this.fetchJobsForTimeWindow(startTime, endTime);
+    for (const job of jobs) {
+      try {
+        await this.fetchJobDetails(job);
+        result.detailsFetched++;
+      } catch (error) {
+        result.errors.push({ jobId: job.id, error: errorMessage(error) });
+        await database.recordDetailsFailure(job.id, errorMessage(error));
+      }
+    }
+    return result;
   }
 
-  async fetchJobsSince(since: Date): Promise<JobFetchResult> {
-    const endTime = new Date();
-    return this.fetchJobsForTimeWindow(since, endTime);
-  }
-
+  // Leaves the cursor alone, so backfilling an old range does not rewind it.
   async backfillJobs(
     startTime: Date,
     endTime: Date
   ): Promise<JobFetchResult[]> {
     const results: JobFetchResult[] = [];
-    const windowSize = config.polling.lookbackHours * 60 * 60 * 1000;
+    const windowSize = config.polling.chunkMinutes * MINUTE;
 
     let currentStart = new Date(startTime);
 
@@ -192,8 +401,6 @@ export class JobFetcherService {
         currentEnd
       );
       results.push(result);
-
-      await new Promise((resolve) => setTimeout(resolve, 1000));
 
       currentStart = new Date(currentEnd);
     }

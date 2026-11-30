@@ -1,11 +1,14 @@
 import * as cron from 'node-cron';
 import { jobFetcher } from './job-fetcher';
+import { queueSnapshot } from './queue-snapshot';
 import { aggregator } from './aggregator';
 import { database } from './database';
 import { config } from '../config';
+import { pollCronExpression } from '../utils/cron';
 
 export class SchedulerService {
   private isRunning = false;
+  private isFetching = false;
 
   async start(): Promise<void> {
     if (this.isRunning) {
@@ -45,7 +48,7 @@ export class SchedulerService {
   }
 
   private scheduleJobFetching(): void {
-    const cronExpression = `0 */${config.polling.intervalHours} * * *`;
+    const cronExpression = pollCronExpression(config.polling.intervalMinutes);
 
     cron.schedule(cronExpression, async () => {
       console.log('Running scheduled job fetching...');
@@ -53,7 +56,7 @@ export class SchedulerService {
     });
 
     console.log(
-      `Job fetching scheduled every ${config.polling.intervalHours} hour(s)`
+      `Job fetching scheduled every ${config.polling.intervalMinutes} minute(s)`
     );
   }
 
@@ -67,20 +70,22 @@ export class SchedulerService {
   }
 
   private async runJobFetching(): Promise<void> {
+    // A catch-up after downtime can outlast the cron interval.
+    if (this.isFetching) {
+      console.log('Previous job fetch still running, skipping this one');
+      return;
+    }
+    this.isFetching = true;
     try {
-      const lastProcessed = await database.getLastProcessedTime('job-fetcher');
-
-      let result;
-      if (lastProcessed) {
-        result = await jobFetcher.fetchJobsSince(lastProcessed);
-      } else {
-        result = await jobFetcher.fetchLastHourJobs();
-      }
+      const result = await jobFetcher.fetchNewJobs();
 
       console.log('Job fetching completed:', {
         totalFetched: result.totalJobsFetched,
         errorJobs: result.errorJobsFound,
         newJobs: result.newJobsProcessed,
+        detailsFetched: result.detailsFetched,
+        comparedJobs: result.comparedJobs,
+        undispatchedSkipped: result.undispatchedSkipped,
         errors: result.errors.length,
       });
 
@@ -89,6 +94,18 @@ export class SchedulerService {
       }
     } catch (error) {
       console.error('Failed to run job fetching:', error);
+    }
+    // After the poll, not on a cron of its own, so the two never send
+    // requests to Galaxy at the same time.
+    try {
+      if (await queueSnapshot.isDue()) {
+        const snapshot = await queueSnapshot.takeSnapshot();
+        console.log('Queue snapshot taken:', snapshot);
+      }
+    } catch (error) {
+      console.error('Failed to take queue snapshot:', error);
+    } finally {
+      this.isFetching = false;
     }
   }
 
@@ -138,9 +155,16 @@ export class SchedulerService {
         totalFetched: acc.totalFetched + result.totalJobsFetched,
         errorJobs: acc.errorJobs + result.errorJobsFound,
         newJobs: acc.newJobs + result.newJobsProcessed,
+        detailsFetched: acc.detailsFetched + result.detailsFetched,
         errors: acc.errors + result.errors.length,
       }),
-      { totalFetched: 0, errorJobs: 0, newJobs: 0, errors: 0 }
+      {
+        totalFetched: 0,
+        errorJobs: 0,
+        newJobs: 0,
+        detailsFetched: 0,
+        errors: 0,
+      }
     );
 
     console.log('Backfill completed:', totals);

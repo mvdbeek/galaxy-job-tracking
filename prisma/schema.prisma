@@ -11,45 +11,72 @@ datasource db {
 }
 
 model Job {
-  id               String            @id
-  toolId           String            @map("tool_id")
-  state            String
-  createdTime      DateTime          @map("created_time")
-  updatedTime      DateTime          @map("updated_time")
-  handler          String?
-  destination      String?
-  historyId        String?           @map("history_id")
-  userId           String?           @map("user_id")
-  commandLine      String?           @map("command_line")
-  exitCode         Int?              @map("exit_code")
-  traceback        String?
-  
+  id                String            @id
+  toolId            String            @map("tool_id")
+  toolVersion       String?           @map("tool_version")
+  state             String
+  // Naive UTC in Galaxy, stored as UTC here. Galaxy's date_range filter
+  // applies to update_time, so for a terminal job it is when it finished.
+  createdTime       DateTime          @map("created_time")
+  updatedTime       DateTime          @map("updated_time")
+  handler           String?
+  // Galaxy 26.2 does not expose the destination id; null until it does.
+  destination       String?
+  jobRunnerName     String?           @map("job_runner_name")
+  externalId        String?           @map("job_runner_external_id")
+  // JSON from /api/jobs/{id}/destination_params, for jobs that get details.
+  destinationParams String?           @map("destination_params")
+  historyId         String?           @map("history_id")
+  userId            String?           @map("user_id")
+  commandLine       String?           @map("command_line")
+  exitCode          Int?              @map("exit_code")
+  traceback         String?
+  info              String?
+  // From the core job metrics (start_epoch, end_epoch), when details exist.
+  runStartTime      DateTime?         @map("run_start_time")
+  runEndTime        DateTime?         @map("run_end_time")
+  detailsFetchedAt  DateTime?         @map("details_fetched_at")
+  // Why the last detail fetch failed; cleared once details are stored. Only
+  // these jobs are retried, so widening the detail scope does not refetch
+  // every older job.
+  detailsError      String?           @map("details_error")
+  // All dataset outputs; at most DETAIL_MAX_OUTPUTS of them are sized.
+  outputCount       Int?              @map("output_count")
+
   // Relations
   jobErrors        JobError[]
   jobMetrics       JobMetric[]
-  
+  jobOutputs       JobOutput[]
+
   @@map("jobs")
   @@index([toolId])
   @@index([state])
   @@index([createdTime])
+  @@index([updatedTime])
   @@index([handler])
   @@index([destination])
+  @@index([jobRunnerName])
 }
 
 model JobError {
   id            Int      @id @default(autoincrement())
-  jobId         String   @map("job_id")
-  stderr        String?
-  stdout        String?
+  jobId         String   @unique @map("job_id")
+  // Galaxy's job_stderr/job_stdout: the job script and the batch system,
+  // e.g. Lmod notes on Stampede3. Rows stored before 2026-11-29 hold
+  // tool_stderr/tool_stdout here instead when the job_ field was empty.
+  jobStderr     String?  @map("stderr")
+  jobStdout     String?  @map("stdout")
+  // The tool's own output, where its error messages are.
+  toolStderr    String?  @map("tool_stderr")
+  toolStdout    String?  @map("tool_stdout")
   errorType     String?  @map("error_type")
   errorMessage  String?  @map("error_message")
   createdAt     DateTime @default(now()) @map("created_at")
-  
+
   // Relations
   job           Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  
+
   @@map("job_errors")
-  @@index([jobId])
   @@index([errorType])
 }
 
@@ -61,14 +88,38 @@ model JobMetric {
   metricValue String   @map("metric_value")
   metricUnit  String?  @map("metric_unit")
   createdAt   DateTime @default(now()) @map("created_at")
-  
+
   // Relations
   job         Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  
+
   @@map("job_metrics")
-  @@index([jobId])
+  @@unique([jobId, metricType, metricName])
   @@index([metricType])
   @@index([metricName])
+}
+
+// Output datasets of ok jobs that get details, for the 0-byte-output check
+// (B2). Rows are replaced whenever the job's details are fetched again.
+model JobOutput {
+  id         Int      @id @default(autoincrement())
+  jobId      String   @map("job_id")
+  datasetId  String   @map("dataset_id")
+  // The job's output name; discovered datasets are named
+  // __new_primary_file_<output>|<element identifier>__.
+  name       String
+  // Null when Galaxy has no size, e.g. for a purged dataset.
+  fileSize   BigInt?  @map("file_size")
+  state      String?
+  extension  String?
+  deleted    Boolean  @default(false)
+  purged     Boolean  @default(false)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  job        Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@map("job_outputs")
+  @@unique([jobId, datasetId])
+  @@index([fileSize])
 }
 
 model JobAggregate {
@@ -99,4 +150,35 @@ model ProcessingStatus {
   
   @@map("processing_status")
   @@unique([processingType])
+}
+// Jobs that have not finished, counted every QUEUE_SNAPSHOT_MINUTES. The
+// fetcher only sees jobs once they finish, so a backlog or a destination that
+// stopped running jobs shows up here first. One row per snapshot, state,
+// runner and tool; the snapshot time is also the queue-snapshot cursor in
+// processing_status, so a snapshot with no unfinished jobs is still recorded.
+model QueueSnapshot {
+  id               Int      @id @default(autoincrement())
+  takenAt          DateTime @map("taken_at")
+  state            String
+  // Null for jobs no handler has dispatched yet (state new).
+  runner           String?
+  toolId           String   @map("tool_id")
+  jobs             Int
+  // Jobs whose update_time is older than QUEUE_STALE_HOURS, i.e. that have
+  // been in this state at least that long.
+  staleJobs        Int      @map("stale_jobs")
+  histories        Int
+  oldestUpdateTime DateTime @map("oldest_update_time")
+  oldestCreateTime DateTime @map("oldest_create_time")
+  // The job with the oldest update_time, to look up on Galaxy.
+  oldestJobId      String   @map("oldest_job_id")
+  // Jobs a handler dispatched to a runner that have no external id yet, i.e.
+  // Galaxy never handed over (Grafana's "dispatched and not submitted"),
+  // and the oldest update_time among them. Null in snapshots taken before
+  // this was counted.
+  unsubmittedJobs       Int?      @map("unsubmitted_jobs")
+  oldestUnsubmittedTime DateTime? @map("oldest_unsubmitted_time")
+
+  @@map("queue_snapshots")
+  @@index([takenAt])
 }

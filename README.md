@@ -34,20 +34,19 @@ A TypeScript application for tracking Galaxy job errors over time, analyzing fai
    Edit `.env` with your configuration:
    ```env
    GALAXY_URL=https://your-galaxy-instance.org
+   # or GALAXY_API_KEY_FILE=/path/to/a/file/holding/the/key
    GALAXY_API_KEY=your_api_key_here
-   DATABASE_URL=postgresql://username:password@localhost:5432/galaxy_job_tracking
+   DATABASE_URL=file:./galaxy-job-tracking.db
    NODE_ENV=production
-   POLL_INTERVAL_HOURS=1
+   POLL_INTERVAL_MINUTES=60
    LOOKBACK_HOURS=1
    ```
 
 3. **Set up the database**:
    ```bash
-   # Create the database
-   createdb galaxy_job_tracking
-   
-   # Run migrations
-   npx prisma db push
+   npx prisma generate
+   # Creates the SQLite file if needed and applies prisma/migrations
+   npm run db:deploy
    ```
 
 4. **Build the application**:
@@ -117,6 +116,32 @@ npm run dev handlers 2024-01-01 2024-01-31
 npm run dev destinations 2024-01-01 2024-01-31
 ```
 
+#### Unfinished Jobs
+The fetcher only sees a job once it finishes, so a backlog, or a destination
+that stopped running jobs, would only show as fewer finished jobs. The service
+also counts the jobs in `new`, `queued` or `running` once an hour, per runner
+and tool, with how long the oldest has been in its state. This shows the
+latest count against the one 24 (or the given) hours earlier. It also counts
+jobs a handler dispatched to a runner that have no external id, i.e. that
+Galaxy never handed over (Grafana's "dispatched and not submitted", but per
+runner and tool), and lists them oldest first. For a Pulsar runner the
+external id is set once Galaxy has sent the job to Pulsar, so a job queued
+for hours with one may still be stuck in Pulsar rather than in the cluster's
+queue:
+```bash
+npm run dev queue
+npm run dev queue 6
+```
+
+#### Refetch Errors
+Errors stored before 2026-11-29 hold `job_stderr || tool_stderr`, so a
+destination whose job script always writes to stderr (Lmod on Stampede3) hid
+the tool's error. This fetches their details again, 3 Galaxy requests per job:
+```bash
+npm run dev refetch-errors stampede3            # last 30 days
+npm run dev refetch-errors stampede3 2026-11-01
+```
+
 ## Database Schema
 
 The system uses the following main tables:
@@ -138,6 +163,10 @@ Jobs are automatically categorized into error types:
 - `exit_code_N`: Non-zero exit codes
 - `job_message_error`: Galaxy job message errors
 - `unknown_error`: Uncategorized failures
+- `not_dispatched`: Failed before a handler gave it a runner (a TPV fail rule, a
+  deleted input). Only one such job per tool per fetch window has its details
+  fetched; the others are stored with this type and no message, so a fail rule
+  that fails thousands of jobs costs a few requests, not three per job.
 
 ## API Structure
 
@@ -156,7 +185,15 @@ npm run dev start
 ### Type Checking
 ```bash
 npx tsc --noEmit
+npm run typecheck   # includes test/
 ```
+
+### Tests
+```bash
+npm test
+```
+Tests run with `node:test` against a hand-written fake of `/api/jobs` (`test/fixtures/fake-galaxy.ts`)
+and a temporary SQLite database. They never contact a Galaxy server.
 
 ### Code Formatting
 ```bash
@@ -169,15 +206,70 @@ npm run lint
 npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/types/galaxy-api.ts
 ```
 
+## Running as a systemd user service
+
+Keep the configuration in an environment file outside the checkout, with the
+key in its own file (`chmod 600`):
+
+```env
+GALAXY_URL=https://usegalaxy.org
+GALAXY_API_KEY_FILE=/path/to/usegalaxy.org.key
+DATABASE_URL=file:/path/to/data/main.db
+NODE_ENV=production
+POLL_INTERVAL_MINUTES=10
+LOOKBACK_HOURS=168
+GALAXY_MIN_REQUEST_INTERVAL_MS=250
+DETAIL_RUNNER_PREFIXES=cyclone_pulsar
+```
+
+`~/.config/systemd/user/galaxy-job-tracking.service`:
+
+```ini
+[Unit]
+Description=galaxy-job-tracking
+After=network-online.target
+
+[Service]
+WorkingDirectory=/path/to/galaxy-job-tracking
+EnvironmentFile=/path/to/main.env
+ExecStartPre=/usr/bin/env npx prisma migrate deploy
+ExecStart=/usr/bin/env node dist/index.js start
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+```
+
+Then `npm run build`, `systemctl --user daemon-reload` and
+`systemctl --user enable --now galaxy-job-tracking`. Run
+`loginctl enable-linger` once so it keeps running while you are logged out.
+On the first start, the fetcher reads `LOOKBACK_HOURS` back, one chunk at a
+time, and the cursor survives restarts.
+
 ## Configuration Options
 
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
 | `GALAXY_URL` | Galaxy instance URL | `https://usegalaxy.org` |
-| `GALAXY_API_KEY` | Galaxy API key | Required |
-| `DATABASE_URL` | PostgreSQL connection string | Required |
-| `POLL_INTERVAL_HOURS` | Job fetching interval | `1` |
-| `LOOKBACK_HOURS` | Time window for fetching | `1` |
+| `GALAXY_API_KEY` | Galaxy API key. Use an admin key: runner, handler and destination params are admin-only | Required, unless `GALAXY_API_KEY_FILE` is set |
+| `GALAXY_API_KEY_FILE` | File holding the API key; takes precedence over `GALAXY_API_KEY` | unset |
+| `DATABASE_URL` | Must match the provider in `prisma/schema.prisma` (SQLite) | `file:./galaxy-job-tracking.db` |
+| `POLL_INTERVAL_MINUTES` | Job fetching interval; must divide 60, or be whole hours dividing 24 | `60` |
+| `LOOKBACK_HOURS` | How far back the first fetch goes; later fetches continue from the stored cursor | `1` |
+| `FETCH_CHUNK_MINUTES` | The cursor advances after each chunk of this size | `60` |
+| `FETCH_SETTLE_LAG_MINUTES` | Fetch only up to now minus this | `2` |
+| `FETCH_OVERLAP_MINUTES` | Re-read this much before the cursor each run | `5` |
+| `FETCH_PAGE_SIZE` | Jobs per `/api/jobs` request; a full page splits the window | `500` |
+| `GALAXY_MIN_REQUEST_INTERVAL_MS` | Minimum gap between Galaxy API requests | `100` |
+| `GALAXY_REQUEST_TIMEOUT_MS` | Aborts and retries a Galaxy request that has not been answered by then | `60000` |
+| `DETAIL_RUNNER_PREFIXES` | Comma-separated. Also fetch details and output sizes for ok jobs whose runner starts with one of these, e.g. `cyclone_pulsar` | unset |
+| `DETAIL_MAX_OUTPUTS` | Outputs sized per ok job, one request each; declared outputs come before discovered ones. `jobs.output_count` holds the full count | `20` |
+| `EMPTY_OUTPUT_COMPARE_JOBS` | When an output on a `DETAIL_RUNNER_PREFIXES` runner is 0 bytes, size the outputs of up to this many recent ok jobs of the same tool on other runners, to compare | `20` |
+| `QUEUE_SNAPSHOT_MINUTES` | After a poll, count the jobs that have not finished if this long, give or take half a poll interval, has passed since the last count (`queue` shows them); `0` turns it off | `60` |
+| `QUEUE_STATES` | Comma-separated states counted. `paused` and `waiting` pile up on purpose and are left out | `new,queued,running` |
+| `QUEUE_STALE_HOURS` | A job this long in its state counts as stale | `24` |
+| `QUEUE_LOOKBACK_DAYS` | Unfinished jobs not updated for longer are not looked for | `365` |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |
 
@@ -185,7 +277,7 @@ npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/ty
 
 ### Database Connection Issues
 - Ensure PostgreSQL is running
-- Verify DATABASE_URL format: `postgresql://user:pass@host:port/db`
+- Verify DATABASE_URL format: `file:./galaxy-job-tracking.db`
 - Check database permissions
 
 ### API Authentication Issues  
@@ -194,7 +286,7 @@ npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/ty
 - Ensure API key has sufficient permissions
 
 ### Memory Issues with Large Datasets
-- Reduce LOOKBACK_HOURS for smaller batches
+- Reduce FETCH_CHUNK_MINUTES so the cursor advances in smaller steps
 - Use backfill command for large historical imports
 - Monitor PostgreSQL memory usage
 

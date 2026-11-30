@@ -67,7 +67,6 @@ export class AggregatorService {
   ): ToolErrorSummary[] {
     const breakdown = new Map<string, ToolErrorSummary>();
 
-    // @ts-ignore - Prisma type compatibility
     for (const job of jobs) {
       const key = `${job.toolId}|${job.handler || 'null'}|${job.destination || 'null'}`;
 

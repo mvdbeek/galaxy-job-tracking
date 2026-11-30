@@ -1,5 +1,33 @@
 import { PrismaClient } from '@prisma/client';
-import type { GalaxyJob } from './galaxy-client';
+import type { GalaxyJob, GalaxyJobMetric } from './galaxy-client';
+import { parseGalaxyDateTime } from '../utils/galaxy-time';
+import { declaredOutputName } from '../utils/output-name';
+
+export interface JobOutputRecord {
+  datasetId: string;
+  name: string;
+  fileSize: number | null;
+  state: string | null;
+  extension: string | null;
+  deleted: boolean;
+  purged: boolean;
+}
+
+// Unfinished jobs of one state, runner and tool in a queue snapshot.
+export interface QueueGroup {
+  state: string;
+  runner: string | null;
+  toolId: string;
+  jobs: number;
+  staleJobs: number;
+  histories: number;
+  oldestUpdateTime: Date;
+  oldestCreateTime: Date;
+  oldestJobId: string;
+  // Null in snapshots taken before unsubmitted jobs were counted.
+  unsubmittedJobs: number | null;
+  oldestUnsubmittedTime: Date | null;
+}
 
 export class DatabaseService {
   private prisma: PrismaClient;
@@ -16,74 +44,272 @@ export class DatabaseService {
     await this.prisma.$disconnect();
   }
 
-  async upsertJob(job: GalaxyJob): Promise<void> {
-    await this.prisma.job.upsert({
-      where: { id: job.id },
-      update: {
-        state: job.state,
-        updatedTime: new Date(job.update_time),
-        exitCode: job.exit_code || null,
-        traceback: job.traceback || null,
-        commandLine: job.command_line || null,
-        handler: job.handler || null,
-        destination: job.destination_id || null,
+  async upsertJobs(jobs: GalaxyJob[]): Promise<void> {
+    await this.prisma.$transaction(
+      jobs.map((job) => {
+        // user_email from the admin view is deliberately not stored.
+        const fields = {
+          toolVersion: job.tool_version ?? null,
+          state: job.state,
+          updatedTime: parseGalaxyDateTime(job.update_time),
+          exitCode: job.exit_code ?? null,
+          traceback: job.traceback ?? null,
+          commandLine: job.command_line ?? null,
+          handler: job.handler ?? null,
+          jobRunnerName: job.job_runner_name ?? null,
+          externalId: job.external_id ?? null,
+          destination: job.destination_id ?? null,
+        };
+        return this.prisma.job.upsert({
+          where: { id: job.id },
+          update: fields,
+          create: {
+            ...fields,
+            id: job.id,
+            toolId: job.tool_id,
+            createdTime: parseGalaxyDateTime(job.create_time),
+            historyId: job.history_id ?? null,
+            userId: job.user_id ?? null,
+          },
+        });
+      })
+    );
+  }
+
+  // State and update time as last stored, and whether details were fetched
+  // since, so re-reading an overlapping window does not refetch them.
+  async getStoredJobs(
+    ids: string[]
+  ): Promise<
+    Map<
+      string,
+      { state: string; updatedTime: Date; detailsFetchedAt: Date | null }
+    >
+  > {
+    const rows = await this.prisma.job.findMany({
+      where: { id: { in: ids } },
+      select: {
+        id: true,
+        state: true,
+        updatedTime: true,
+        detailsFetchedAt: true,
       },
-      create: {
-        id: job.id,
-        toolId: job.tool_id,
-        state: job.state,
-        createdTime: new Date(job.create_time),
-        updatedTime: new Date(job.update_time),
-        historyId: job.history_id,
-        userId: job.user_id || null,
-        commandLine: job.command_line || null,
-        exitCode: job.exit_code || null,
-        traceback: job.traceback || null,
-        handler: job.handler || null,
-        destination: job.destination_id || null,
-      },
+    });
+    return new Map(rows.map((row) => [row.id, row]));
+  }
+
+  async recordDetailsFailure(jobId: string, error: string): Promise<void> {
+    await this.prisma.job.update({
+      where: { id: jobId },
+      data: { detailsError: error },
     });
   }
 
-  async storeJobError(
-    jobId: string,
-    stderr?: string,
-    stdout?: string,
-    errorType?: string,
-    errorMessage?: string
-  ): Promise<void> {
-    await this.prisma.jobError.create({
-      data: {
-        jobId,
-        stderr: stderr || null,
-        stdout: stdout || null,
-        errorType: errorType || null,
-        errorMessage: errorMessage || null,
+  /**
+   * A failed job that never got a runner, stored without fetching its
+   * details: marked as fetched so it is not retried, with an error row so
+   * it is counted. Its message is unknown; the same tool's other
+   * undispatched failures in that window include one with details.
+   */
+  async storeUndispatchedError(jobId: string): Promise<void> {
+    const error = {
+      jobStderr: null,
+      jobStdout: null,
+      toolStderr: null,
+      toolStdout: null,
+      errorType: 'not_dispatched',
+      errorMessage: null,
+    };
+    await this.prisma.$transaction([
+      this.prisma.job.update({
+        where: { id: jobId },
+        data: { detailsFetchedAt: new Date(), detailsError: null },
+      }),
+      this.prisma.jobError.upsert({
+        where: { jobId },
+        update: error,
+        create: { jobId, ...error },
+      }),
+    ]);
+  }
+
+  async getJobsWithFailedDetails(
+    since: Date,
+    limit: number
+  ): Promise<Array<{ id: string; state: string }>> {
+    return this.prisma.job.findMany({
+      where: {
+        detailsFetchedAt: null,
+        detailsError: { not: null },
+        updatedTime: { gte: since },
       },
+      select: { id: true, state: true },
+      orderBy: { updatedTime: 'asc' },
+      take: limit,
     });
   }
 
-  async storeJobMetrics(
-    jobId: string,
-    metrics: Array<{
-      name: string;
-      plugin: string;
-      raw_value: string;
-      title: string;
-      value: string;
-    }>
-  ): Promise<void> {
-    const metricData = metrics.map((metric) => ({
-      jobId,
-      metricType: metric.plugin,
-      metricName: metric.name,
-      metricValue: metric.raw_value,
-      metricUnit: this.extractUnit(metric.value) || null,
-    }));
-
-    await this.prisma.jobMetric.createMany({
-      data: metricData,
+  /**
+   * Failed jobs on a runner whose error was stored without tool_stderr: before
+   * the streams were kept apart, or because the tool wrote none.
+   */
+  async getErrorsWithoutToolStderr(
+    runner: string,
+    since: Date
+  ): Promise<Array<{ id: string; state: string }>> {
+    return this.prisma.job.findMany({
+      where: {
+        state: 'error',
+        jobRunnerName: runner,
+        updatedTime: { gte: since },
+        jobErrors: { some: { toolStderr: null } },
+      },
+      select: { id: true, state: true },
+      orderBy: { updatedTime: 'asc' },
     });
+  }
+
+  /**
+   * Replaces whatever an earlier fetch stored for this job, so a job seen
+   * again in an overlapping window is not counted twice.
+   */
+  async storeJobDetails(
+    jobId: string,
+    details: {
+      info: string | null;
+      destinationParams: Record<string, unknown> | null;
+      runStartTime: Date | null;
+      runEndTime: Date | null;
+      metrics: GalaxyJobMetric[];
+      outputCount: number;
+      outputs: JobOutputRecord[];
+      error: {
+        jobStderr: string | null;
+        jobStdout: string | null;
+        toolStderr: string | null;
+        toolStdout: string | null;
+        errorType: string;
+        errorMessage: string;
+      } | null;
+    }
+  ): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.job.update({
+        where: { id: jobId },
+        data: {
+          info: details.info,
+          destinationParams: details.destinationParams
+            ? JSON.stringify(details.destinationParams)
+            : null,
+          runStartTime: details.runStartTime,
+          runEndTime: details.runEndTime,
+          detailsFetchedAt: new Date(),
+          detailsError: null,
+          outputCount: details.outputCount,
+        },
+      }),
+      this.prisma.jobMetric.deleteMany({ where: { jobId } }),
+      this.prisma.jobMetric.createMany({
+        data: details.metrics.map((metric) => ({
+          jobId,
+          metricType: metric.plugin,
+          metricName: metric.name,
+          metricValue: metric.raw_value,
+          metricUnit: this.extractUnit(metric.value) || null,
+        })),
+      }),
+      ...this.replaceOutputs(jobId, details.outputs),
+      details.error
+        ? this.prisma.jobError.upsert({
+            where: { jobId },
+            update: details.error,
+            create: { jobId, ...details.error },
+          })
+        : this.prisma.jobError.deleteMany({ where: { jobId } }),
+    ]);
+  }
+
+  // Sizes of a job compared with an empty output, without its details.
+  async storeJobOutputs(
+    jobId: string,
+    outputCount: number,
+    outputs: JobOutputRecord[]
+  ): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.job.update({ where: { id: jobId }, data: { outputCount } }),
+      ...this.replaceOutputs(jobId, outputs),
+    ]);
+  }
+
+  private replaceOutputs(
+    jobId: string,
+    outputs: JobOutputRecord[]
+  ): [
+    ReturnType<PrismaClient['jobOutput']['deleteMany']>,
+    ReturnType<PrismaClient['jobOutput']['createMany']>,
+  ] {
+    return [
+      this.prisma.jobOutput.deleteMany({ where: { jobId } }),
+      this.prisma.jobOutput.createMany({
+        data: outputs.map((output) => ({
+          ...output,
+          jobId,
+          fileSize: output.fileSize === null ? null : BigInt(output.fileSize),
+        })),
+      }),
+    ];
+  }
+
+  // Tools with an empty ok output on one of these runners since then.
+  async getToolsWithEmptyOutputs(
+    since: Date,
+    runnerPrefixes: string[]
+  ): Promise<string[]> {
+    const jobs = await this.prisma.job.findMany({
+      where: {
+        state: 'ok',
+        updatedTime: { gte: since },
+        OR: runnerPrefixes.map((prefix) => ({
+          jobRunnerName: { startsWith: prefix },
+        })),
+        jobOutputs: { some: { state: 'ok', fileSize: BigInt(0) } },
+      },
+      select: { toolId: true },
+      distinct: ['toolId'],
+    });
+    return jobs.map((job) => job.toolId);
+  }
+
+  /**
+   * Recent ok jobs of this tool on any other runner whose outputs have not
+   * been sized yet, so that at most `limit` of them are ever compared.
+   */
+  async getJobsToCompare(
+    toolId: string,
+    runnerPrefixes: string[],
+    limit: number
+  ): Promise<string[]> {
+    const otherRunner = {
+      toolId,
+      state: 'ok',
+      jobRunnerName: { not: null },
+      NOT: runnerPrefixes.map((prefix) => ({
+        jobRunnerName: { startsWith: prefix },
+      })),
+    };
+    const compared = await this.prisma.job.count({
+      where: { ...otherRunner, outputCount: { not: null } },
+    });
+    if (compared >= limit) {
+      return [];
+    }
+    const jobs = await this.prisma.job.findMany({
+      where: { ...otherRunner, outputCount: null },
+      select: { id: true },
+      orderBy: { updatedTime: 'desc' },
+      take: limit - compared,
+    });
+    return jobs.map((job) => job.id);
   }
 
   private extractUnit(valueString: string): string | undefined {
@@ -159,6 +385,130 @@ export class DatabaseService {
     };
   }
 
+  // Terminal jobs by runner and state, by update (finish) time.
+  async getRunnerSummary(
+    start: Date,
+    end: Date
+  ): Promise<
+    Array<{
+      runner: string | null;
+      state: string;
+      jobs: number;
+      detailed: number;
+    }>
+  > {
+    const where = { updatedTime: { gte: start, lte: end } };
+    const [all, detailed] = await Promise.all([
+      this.prisma.job.groupBy({
+        by: ['jobRunnerName', 'state'],
+        where,
+        _count: { _all: true },
+      }),
+      this.prisma.job.groupBy({
+        by: ['jobRunnerName', 'state'],
+        where: { ...where, detailsFetchedAt: { not: null } },
+        _count: { _all: true },
+      }),
+    ]);
+    const key = (row: {
+      jobRunnerName: string | null;
+      state: string;
+    }): string => `${row.jobRunnerName}\t${row.state}`;
+    const detailedCounts = new Map(
+      detailed.map((row) => [key(row), row._count._all])
+    );
+    return all
+      .map((row) => ({
+        runner: row.jobRunnerName,
+        state: row.state,
+        jobs: row._count._all,
+        detailed: detailedCounts.get(key(row)) ?? 0,
+      }))
+      .sort((a, b) => b.jobs - a.jobs);
+  }
+
+  /**
+   * B2: ok jobs with an empty output, per runner and tool, against the ok
+   * jobs whose outputs were sized. Only tools with at least one empty output
+   * are returned.
+   */
+  /**
+   * Per tool output with an empty ok dataset in any sized job, how often it
+   * was empty on each runner. A deferred or discarded dataset has no file;
+   * only ok ones count.
+   */
+  async getEmptyOutputSummary(
+    start: Date,
+    end: Date
+  ): Promise<
+    Array<{
+      toolId: string;
+      output: string;
+      runner: string | null;
+      sizedJobs: number;
+      emptyJobs: number;
+    }>
+  > {
+    const jobs = await this.prisma.job.findMany({
+      where: {
+        state: 'ok',
+        updatedTime: { gte: start, lte: end },
+        jobOutputs: { some: {} },
+      },
+      select: {
+        toolId: true,
+        jobRunnerName: true,
+        jobOutputs: { select: { name: true, fileSize: true, state: true } },
+      },
+    });
+
+    const groups = new Map<
+      string,
+      {
+        toolId: string;
+        output: string;
+        runner: string | null;
+        sizedJobs: number;
+        emptyJobs: number;
+      }
+    >();
+    for (const job of jobs) {
+      const empty = new Map<string, boolean>();
+      for (const output of job.jobOutputs) {
+        const name = declaredOutputName(output.name);
+        const isEmpty = output.state === 'ok' && output.fileSize === BigInt(0);
+        empty.set(name, (empty.get(name) ?? false) || isEmpty);
+      }
+      for (const [output, isEmpty] of empty) {
+        const key = `${job.toolId}\t${output}\t${job.jobRunnerName}`;
+        const group = groups.get(key) ?? {
+          toolId: job.toolId,
+          output,
+          runner: job.jobRunnerName,
+          sizedJobs: 0,
+          emptyJobs: 0,
+        };
+        group.sizedJobs++;
+        group.emptyJobs += isEmpty ? 1 : 0;
+        groups.set(key, group);
+      }
+    }
+
+    const withEmpty = new Set(
+      Array.from(groups.values())
+        .filter((group) => group.emptyJobs > 0)
+        .map((group) => `${group.toolId}\t${group.output}`)
+    );
+    return Array.from(groups.values())
+      .filter((group) => withEmpty.has(`${group.toolId}\t${group.output}`))
+      .sort(
+        (a, b) =>
+          a.toolId.localeCompare(b.toolId) ||
+          a.output.localeCompare(b.output) ||
+          (a.runner ?? '').localeCompare(b.runner ?? '')
+      );
+  }
+
   async storeJobAggregate(
     timeWindow: Date,
     toolId: string,
@@ -194,6 +544,55 @@ export class DatabaseService {
         errorCount,
         totalCount,
         errorRate,
+      },
+    });
+  }
+
+  // The groups and the cursor together, so a snapshot is stored whole or
+  // not at all and its time is known even when no job was unfinished.
+  async storeQueueSnapshot(
+    takenAt: Date,
+    groups: QueueGroup[],
+    cursor: string
+  ): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.queueSnapshot.createMany({
+        data: groups.map((group) => ({ ...group, takenAt })),
+      }),
+      this.prisma.processingStatus.upsert({
+        where: { processingType: cursor },
+        update: { lastProcessedTime: takenAt },
+        create: { processingType: cursor, lastProcessedTime: takenAt },
+      }),
+    ]);
+  }
+
+  // When the latest snapshot that found unfinished jobs was taken, at or
+  // before `at`.
+  async getQueueSnapshotTime(at: Date): Promise<Date | null> {
+    const latest = await this.prisma.queueSnapshot.findFirst({
+      where: { takenAt: { lte: at } },
+      orderBy: { takenAt: 'desc' },
+      select: { takenAt: true },
+    });
+    return latest?.takenAt ?? null;
+  }
+
+  async getQueueGroups(takenAt: Date): Promise<QueueGroup[]> {
+    return this.prisma.queueSnapshot.findMany({
+      where: { takenAt },
+      select: {
+        state: true,
+        runner: true,
+        toolId: true,
+        jobs: true,
+        staleJobs: true,
+        histories: true,
+        oldestUpdateTime: true,
+        oldestCreateTime: true,
+        oldestJobId: true,
+        unsubmittedJobs: true,
+        oldestUnsubmittedTime: true,
       },
     });
   }
