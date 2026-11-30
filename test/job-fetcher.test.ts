@@ -390,4 +390,71 @@ describe('JobFetcherService.fetchNewJobs', () => {
       0
     );
   });
+
+  it('fetches one undispatched failure per tool and stores the rest without requests', async () => {
+    // As a TPV fail rule does: failed with no runner and no external id.
+    const undispatched = (id: number, toolId: string): GalaxyJob => ({
+      ...adminJob(id, `2026-11-21T14:${10 + id - 0x20}:00.000000`, 'error'),
+      tool_id: toolId,
+      job_runner_name: null,
+      external_id: null,
+      command_line: null,
+    });
+    const failed = [
+      undispatched(0x20, 'gtdbtk'),
+      undispatched(0x21, 'gtdbtk'),
+      undispatched(0x22, 'gtdbtk'),
+      undispatched(0x23, 'busco'),
+    ];
+    for (const job of failed) {
+      detailsById[job.id] = details(job, 0, 0, { out_file1: oomOutput.id });
+    }
+    galaxy.jobs.push(...failed);
+    const before = galaxy.requests.length;
+
+    const window = [
+      new Date('2026-11-21T14:00:00Z'),
+      new Date('2026-11-21T15:00:00Z'),
+    ] as const;
+    const result = await jobFetcher.fetchJobsForTimeWindow(...window);
+
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.detailsFetched, 2);
+    assert.equal(result.undispatchedSkipped, 2);
+    // Listed newest first, so the last gtdbtk job and the busco job are
+    // sampled: their job and its output's message, no destination params.
+    const paths = galaxy.requests
+      .slice(before)
+      .map((url) => url.pathname)
+      .filter((path) => path !== '/api/jobs');
+    assert.deepEqual(paths.sort(), [
+      `/api/datasets/${oomOutput.id}`,
+      `/api/datasets/${oomOutput.id}`,
+      `/api/jobs/${failed[2].id}`,
+      `/api/jobs/${failed[3].id}`,
+    ]);
+
+    const errors = await prisma.jobError.findMany({
+      where: { jobId: { in: failed.map((job) => job.id) } },
+      orderBy: { jobId: 'asc' },
+    });
+    assert.deepEqual(
+      errors.map((e) => [e.jobId, e.errorType, e.errorMessage !== null]),
+      [
+        [failed[0].id, 'not_dispatched', false],
+        [failed[1].id, 'not_dispatched', false],
+        [failed[2].id, 'memory_limit_reached', true],
+        [failed[3].id, 'memory_limit_reached', true],
+      ]
+    );
+
+    // Marked as fetched, so neither the overlap nor the retry asks again.
+    const again = galaxy.requests.length;
+    await jobFetcher.fetchJobsForTimeWindow(...window);
+    assert.equal(
+      galaxy.requests.slice(again).filter((u) => u.pathname !== '/api/jobs')
+        .length,
+      0
+    );
+  });
 });

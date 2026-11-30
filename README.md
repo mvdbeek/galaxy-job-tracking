@@ -163,6 +163,10 @@ Jobs are automatically categorized into error types:
 - `exit_code_N`: Non-zero exit codes
 - `job_message_error`: Galaxy job message errors
 - `unknown_error`: Uncategorized failures
+- `not_dispatched`: Failed before a handler gave it a runner (a TPV fail rule, a
+  deleted input). Only one such job per tool per fetch window has its details
+  fetched; the others are stored with this type and no message, so a fail rule
+  that fails thousands of jobs costs a few requests, not three per job.
 
 ## API Structure
 

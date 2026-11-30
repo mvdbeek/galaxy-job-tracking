@@ -105,6 +105,34 @@ export class DatabaseService {
     });
   }
 
+  /**
+   * A failed job that never got a runner, stored without fetching its
+   * details: marked as fetched so it is not retried, with an error row so
+   * it is counted. Its message is unknown; the same tool's other
+   * undispatched failures in that window include one with details.
+   */
+  async storeUndispatchedError(jobId: string): Promise<void> {
+    const error = {
+      jobStderr: null,
+      jobStdout: null,
+      toolStderr: null,
+      toolStdout: null,
+      errorType: 'not_dispatched',
+      errorMessage: null,
+    };
+    await this.prisma.$transaction([
+      this.prisma.job.update({
+        where: { id: jobId },
+        data: { detailsFetchedAt: new Date(), detailsError: null },
+      }),
+      this.prisma.jobError.upsert({
+        where: { jobId },
+        update: error,
+        create: { jobId, ...error },
+      }),
+    ]);
+  }
+
   async getJobsWithFailedDetails(
     since: Date,
     limit: number

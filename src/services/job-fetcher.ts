@@ -28,6 +28,8 @@ export interface JobFetchResult {
   newJobsProcessed: number;
   detailsFetched: number;
   comparedJobs: number;
+  // Failed jobs that never got a runner, stored without their details.
+  undispatchedSkipped: number;
   errors: Array<{ jobId: string; error: string }>;
 }
 
@@ -38,6 +40,7 @@ function emptyResult(): JobFetchResult {
     newJobsProcessed: 0,
     detailsFetched: 0,
     comparedJobs: 0,
+    undispatchedSkipped: 0,
     errors: [],
   };
 }
@@ -48,6 +51,7 @@ function addResult(total: JobFetchResult, part: JobFetchResult): void {
   total.newJobsProcessed += part.newJobsProcessed;
   total.detailsFetched += part.detailsFetched;
   total.comparedJobs += part.comparedJobs;
+  total.undispatchedSkipped += part.undispatchedSkipped;
   total.errors.push(...part.errors);
 }
 
@@ -152,6 +156,9 @@ export class JobFetcherService {
     );
 
     result.totalJobsFetched = jobs.length;
+    // Tools whose undispatched failures already had details fetched in this
+    // window; see the comment where it is used.
+    const sampledUndispatched = new Set<string>();
     console.log(
       `Fetched ${jobs.length} terminal jobs for time window ${startTime.toISOString()} to ${endTime.toISOString()}`
     );
@@ -175,8 +182,22 @@ export class JobFetcherService {
         if (!this.inDetailScope(job) || unchanged) {
           continue;
         }
+        // A job that failed before a handler gave it a runner (a TPV fail
+        // rule, a deleted input) never ran: there is no stderr, metrics or
+        // destination. A fail rule can fail thousands of jobs at once, so
+        // fetch the message of one per tool per window and store the rest
+        // as not dispatched, without requests.
+        const dispatched = Boolean(job.job_runner_name);
+        if (job.state === 'error' && !dispatched) {
+          if (sampledUndispatched.has(job.tool_id)) {
+            await database.storeUndispatchedError(job.id);
+            result.undispatchedSkipped++;
+            continue;
+          }
+          sampledUndispatched.add(job.tool_id);
+        }
         try {
-          await this.fetchJobDetails(job);
+          await this.fetchJobDetails(job, { withDestination: dispatched });
           result.detailsFetched++;
         } catch (error) {
           result.errors.push({ jobId: job.id, error: errorMessage(error) });
@@ -193,16 +214,17 @@ export class JobFetcherService {
   }
 
   private async fetchJobDetails(
-    job: Pick<GalaxyJob, 'id' | 'state'>
+    job: Pick<GalaxyJob, 'id' | 'state'>,
+    { withDestination = true } = {}
   ): Promise<void> {
     const response = await galaxyClient.getJobDetails(job.id);
     const details = {
       ...response,
       info: job.state === 'error' ? await this.failureMessage(response) : null,
     };
-    const destinationParams = await galaxyClient.getJobDestinationParams(
-      job.id
-    );
+    const destinationParams = withDestination
+      ? await galaxyClient.getJobDestinationParams(job.id)
+      : null;
     const metrics = details.job_metrics ?? [];
     const outputIds = datasetOutputs(Object.entries(details.outputs ?? {}));
     const outputs = job.state === 'ok' ? await this.outputSizes(outputIds) : [];
