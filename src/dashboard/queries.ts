@@ -249,6 +249,41 @@ export interface StuckGroup {
   unsubmitted: number;
 }
 
+export const SECTIONS = [
+  'queue',
+  'outcomes',
+  'suspect',
+  'stuck',
+  'trends',
+] as const;
+
+export interface DashboardEvent {
+  id: number;
+  time: number;
+  label: string;
+  // Sections that start at this event by default.
+  sections: string[];
+  // repository@commit for deploys imported from git, else null.
+  source: string | null;
+  url: string | null;
+}
+
+export async function listDashboardEvents(
+  prisma: PrismaClient
+): Promise<DashboardEvent[]> {
+  const events = await prisma.dashboardEvent.findMany({
+    orderBy: { time: 'asc' },
+  });
+  return events.map((event) => ({
+    id: event.id,
+    time: event.time.getTime(),
+    label: event.label,
+    sections: event.sections ? event.sections.split(',') : [],
+    source: event.source,
+    url: event.url,
+  }));
+}
+
 export interface StuckJobs {
   takenAt: number | null;
   groups: StuckGroup[];
@@ -260,7 +295,10 @@ export interface StuckJobs {
 // waiting on inputs that will never arrive.
 export async function stuckJobs(
   prisma: PrismaClient,
-  thresholds: { queuedHours: number; runningHours: number; newHours: number }
+  thresholds: { queuedHours: number; runningHours: number; newHours: number },
+  // Groups whose oldest job entered its state before this are left out,
+  // e.g. orphans from before a fix.
+  from = 0
 ): Promise<StuckJobs> {
   const latest = await prisma.$queryRaw<Raw[]>`
     SELECT MAX(taken_at) AS taken_at FROM queue_snapshots`;
@@ -276,7 +314,7 @@ export async function stuckJobs(
       jobs, stale_jobs, histories, oldest_update_time, oldest_job_id,
       COALESCE(unsubmitted_jobs, 0) AS unsubmitted
     FROM queue_snapshots
-    WHERE taken_at = ${takenAt} AND (
+    WHERE taken_at = ${takenAt} AND oldest_update_time >= ${from} AND (
       (state = 'queued' AND oldest_update_time < ${queued}) OR
       (state = 'running' AND oldest_update_time < ${running}) OR
       (${thresholds.newHours} > 0 AND state = 'new'
@@ -295,6 +333,86 @@ export async function stuckJobs(
       ageHours: (takenAt - num(row.oldest_update_time)) / HOUR,
       oldestJobId: String(row.oldest_job_id),
       unsubmitted: num(row.unsubmitted),
+    })),
+  };
+}
+
+export interface DailyTrends {
+  // Finished jobs per UTC day, runner and final state (ok, error, deleted),
+  // by the day they finished. Runner stands in for the destination, which
+  // Galaxy 26.2 does not expose.
+  states: Array<{ day: number; runner: string; state: string; jobs: number }>;
+  // Failed jobs per day, runner and error type.
+  errorTypes: Array<{
+    day: number;
+    runner: string;
+    errorType: string;
+    jobs: number;
+  }>;
+  // Unfinished jobs per day, runner and state: the peak over the day's
+  // snapshots. Only as far back as the snapshots go.
+  unfinished: Array<{
+    day: number;
+    runner: string;
+    state: string;
+    peak: number;
+  }>;
+}
+
+export async function dailyTrends(
+  prisma: PrismaClient,
+  since: number
+): Promise<DailyTrends> {
+  const day = 24 * HOUR;
+  const states = await prisma.$queryRaw<Raw[]>`
+    SELECT (updated_time / ${day}) * ${day} AS day,
+      COALESCE(job_runner_name, ${NOT_DISPATCHED}) AS runner,
+      state, COUNT(*) AS jobs
+    FROM jobs
+    WHERE updated_time >= ${since}
+    GROUP BY day, runner, state
+    ORDER BY day, runner, state`;
+  const errorTypes = await prisma.$queryRaw<Raw[]>`
+    SELECT (j.updated_time / ${day}) * ${day} AS day,
+      COALESCE(j.job_runner_name, ${NOT_DISPATCHED}) AS runner,
+      COALESCE(e.error_type, '(no details)') AS error_type,
+      COUNT(*) AS jobs
+    FROM jobs j
+    LEFT JOIN job_errors e ON e.job_id = j.id
+    WHERE j.state = 'error' AND j.updated_time >= ${since}
+    GROUP BY day, runner, error_type
+    ORDER BY day, runner, error_type`;
+  // Sum over tools per snapshot first, then the peak over the day.
+  const unfinished = await prisma.$queryRaw<Raw[]>`
+    SELECT (taken_at / ${day}) * ${day} AS day, runner, state,
+      MAX(jobs) AS peak
+    FROM (
+      SELECT taken_at, COALESCE(runner, ${NOT_DISPATCHED}) AS runner, state,
+        SUM(jobs) AS jobs
+      FROM queue_snapshots
+      WHERE taken_at >= ${since}
+      GROUP BY taken_at, runner, state
+    )
+    GROUP BY day, runner, state
+    ORDER BY day, runner, state`;
+  return {
+    states: states.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      state: String(row.state),
+      jobs: num(row.jobs),
+    })),
+    errorTypes: errorTypes.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      errorType: String(row.error_type),
+      jobs: num(row.jobs),
+    })),
+    unfinished: unfinished.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      state: String(row.state),
+      peak: num(row.peak),
     })),
   };
 }

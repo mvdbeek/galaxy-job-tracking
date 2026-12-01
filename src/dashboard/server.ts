@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import {
+  dailyTrends,
+  listDashboardEvents,
   outcomes,
   queueHealth,
   stuckJobs,
@@ -68,12 +70,17 @@ export function createDashboardServer(
   const now = options.now ?? Date.now;
 
   async function api(path: string, query: URLSearchParams): Promise<unknown> {
+    // A section's cutoff (an event, e.g. a fix) overrides the range when
+    // it is later.
+    const from = param(query, 'from', 0, 0, Number.MAX_SAFE_INTEGER);
     const since = (): number =>
-      now() - param(query, 'hours', 48, 1, 24 * 90) * HOUR;
+      Math.max(now() - param(query, 'hours', 48, 1, 24 * 90) * HOUR, from);
     const limit = param(query, 'limit', 50, 1, 500);
     switch (path) {
       case '/api/meta':
         return { galaxyUrl: options.galaxyUrl, now: now() };
+      case '/api/events':
+        return listDashboardEvents(prisma);
       case '/api/queue':
         return queueHealth(prisma, since());
       case '/api/outcomes':
@@ -86,12 +93,25 @@ export function createDashboardServer(
         return topErrors(prisma, since(), limit);
       case '/api/suspect':
         return suspectSuccesses(prisma, since(), limit);
+      case '/api/daily': {
+        // Whole UTC days, so the first day is not cut short, unless a
+        // cutoff starts later.
+        const day = 24 * HOUR;
+        const start =
+          Math.floor((now() - param(query, 'days', 90, 1, 3650) * day) / day) *
+          day;
+        return dailyTrends(prisma, Math.max(start, from));
+      }
       case '/api/stuck':
-        return stuckJobs(prisma, {
-          queuedHours: param(query, 'queuedHours', 6, 0, 24 * 90),
-          runningHours: param(query, 'runningHours', 48, 0, 24 * 90),
-          newHours: param(query, 'newHours', 0, 0, 24 * 90),
-        });
+        return stuckJobs(
+          prisma,
+          {
+            queuedHours: param(query, 'queuedHours', 6, 0, 24 * 90),
+            runningHours: param(query, 'runningHours', 48, 0, 24 * 90),
+            newHours: param(query, 'newHours', 0, 0, 24 * 90),
+          },
+          from
+        );
       default:
         return undefined;
     }

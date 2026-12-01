@@ -29,6 +29,14 @@ export interface QueueGroup {
   oldestUnsubmittedTime: Date | null;
 }
 
+export interface DashboardEventRecord {
+  id: number;
+  time: Date;
+  label: string;
+  // Sections that start at this event by default.
+  sections: string[];
+}
+
 export class DatabaseService {
   private prisma: PrismaClient;
 
@@ -550,6 +558,73 @@ export class DatabaseService {
 
   // The groups and the cursor together, so a snapshot is stored whole or
   // not at all and its time is known even when no job was unfinished.
+  // Listed by listDashboardEvents in dashboard/queries.ts.
+  async addDashboardEvent(
+    time: Date,
+    label: string,
+    sections: string[]
+  ): Promise<number> {
+    const event = await this.prisma.dashboardEvent.create({
+      data: {
+        time,
+        label,
+        sections: sections.length > 0 ? sections.join(',') : null,
+      },
+    });
+    return event.id;
+  }
+
+  /**
+   * Events imported from git, keyed on their source: new ones are added and
+   * known ones get the time and label again, keeping any sections set on
+   * them since. Returns how many were added.
+   */
+  async upsertImportedEvents(
+    events: Array<{
+      source: string;
+      time: Date;
+      label: string;
+      url: string | null;
+    }>
+  ): Promise<number> {
+    const known = new Set(
+      (
+        await this.prisma.dashboardEvent.findMany({
+          where: { source: { in: events.map((e) => e.source) } },
+          select: { source: true },
+        })
+      ).map((e) => e.source)
+    );
+    await this.prisma.$transaction(
+      events.map((event) =>
+        this.prisma.dashboardEvent.upsert({
+          where: { source: event.source },
+          update: { time: event.time, label: event.label, url: event.url },
+          create: event,
+        })
+      )
+    );
+    return events.filter((e) => !known.has(e.source)).length;
+  }
+
+  async setDashboardEventSections(
+    id: number,
+    sections: string[]
+  ): Promise<boolean> {
+    const { count } = await this.prisma.dashboardEvent.updateMany({
+      where: { id },
+      data: { sections: sections.length > 0 ? sections.join(',') : null },
+    });
+    return count > 0;
+  }
+
+  async removeDashboardEvent(id: number): Promise<boolean> {
+    const { count } = await this.prisma.dashboardEvent.deleteMany({
+      where: { id },
+    });
+    return count > 0;
+  }
+
   async storeQueueSnapshot(
     takenAt: Date,
     groups: QueueGroup[],

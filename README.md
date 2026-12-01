@@ -249,7 +249,7 @@ time, and the cursor survives restarts.
 
 ## Diagnostic dashboard
 
-`node dist/index.js dashboard` serves a dashboard with four sections. It only
+`node dist/index.js dashboard` serves a dashboard with five sections. It only
 reads the database and needs no Galaxy key, so it can run next to the tracker
 with the same environment file:
 
@@ -263,10 +263,54 @@ with the same environment file:
   whose container broke), and empty outputs of ok jobs that were sized.
 - **Stuck and orphaned jobs**: groups in the latest snapshot queued or
   running for longer than adjustable thresholds, with the oldest job.
+- **Daily trends**, overall or for one runner: finished jobs per day by
+  state and by runner, the error rate and error types per day, the daily
+  peak of unfinished jobs from the snapshots, and a per-runner summary with
+  the last 7 days against the 7 before. Galaxy does not expose the
+  destination id, so the runner stands in for the destination.
+
+### Events and cutoffs
+
+Mark events such as a deployed fix with `events`; they are drawn as dashed
+lines on every chart, and each section has a **From** picker to start at one
+instead of at the range start:
+
+```bash
+node dist/index.js events add 2026-12-02T10:00Z "anvil exit codes fixed" suspect
+node dist/index.js events list
+node dist/index.js events remove 3
+```
+
+Deploys can be read from the playbooks' git history instead. Changes are
+merged when they are deployed, so the time a commit reached the main branch is
+taken as the deploy time:
+
+```bash
+git -C ~/src/usegalaxy-playbook pull
+node dist/index.js events import ~/src/usegalaxy-playbook 2026-11-07
+node dist/index.js events import ~/src/infrastructure-playbook 2026-11-07
+node dist/index.js events sections <id> queue,trends   # id from events list
+```
+
+`import` reads the clone with `git log --first-parent` (no GitHub requests),
+labels PR merges with their title, and keeps the commits that touch the given
+paths, by default the ones that reach Main for usegalaxy-playbook
+(`env/main/`, `env/common/`) and infrastructure-playbook (Pulsar, Galaxy
+server and load balancer vars, the usegalaxy nginx templates). Importing
+again updates the events instead of duplicating them. Imported deploys are
+drawn lighter than events added by hand, and the header's **Events on
+charts** picker hides them.
+
+The optional third argument of `add` (and the second of `sections`) names the sections (`queue`, `outcomes`,
+`suspect`, `stuck`, `trends`, comma-separated) that start at the event by
+default, so the suspect section above only counts jobs that finished after
+the fix. A cutoff applies to what a section counts: jobs that finished, or
+snapshots taken, after it; in the stuck section, groups whose oldest job
+entered its state after it.
 
 The server is plain `node:http` with a JSON API under `/api/` (`queue`,
-`outcomes`, `errors`, `suspect`, `stuck`, with `hours` and the thresholds as
-query parameters); the client in `dashboard/` draws the charts with Chart.js,
+`outcomes`, `errors`, `suspect`, `stuck`, `daily`, `events`, with `hours`,
+`days`, `from` (a cutoff in ms) and the thresholds as query parameters); the client in `dashboard/` draws the charts with Chart.js,
 served from `node_modules`. The page refreshes every five minutes.
 
 It listens on `DASHBOARD_HOST:DASHBOARD_PORT`, `127.0.0.1:8090` by default.
