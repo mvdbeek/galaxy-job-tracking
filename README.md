@@ -206,6 +206,51 @@ npm run lint
 npx openapi-typescript https://your-galaxy-instance.org/openapi.json -o ./src/types/galaxy-api.ts
 ```
 
+## Error causes
+
+Each failed job gets a cause besides its error type: **user** (inputs or
+parameters), **wrapper** (the tool wrapper or its container), **infrastructure**
+(the destination), **resources** (memory or wall time), **admin** (refused by a
+TPV rule) or **unknown**. Rules on the error text decide (`error-cause.ts`),
+and `cause_basis` records which rule, e.g. `message:disk-quota`. Failures
+stored without details inherit the cause of the job of the same tool whose
+details were fetched (`sampled:<job id>`).
+
+Errors are also compacted into **signatures**: the tool without its version
+plus the key error line with paths, numbers and quoted values masked, so the
+same failure on different inputs counts once. On Main, about 34,000 failures
+the rules leave unknown collapse into about 3,200 signatures, and the 100 most
+frequent cover 58% of them.
+
+```bash
+node dist/index.js reclassify          # all stored errors, no Galaxy requests
+```
+
+### Claude's call on unknown signatures (optional)
+
+```bash
+node dist/index.js classify-errors 30 --dry-run   # what would be sent
+node dist/index.js classify-errors 30             # ask, and store the verdicts
+```
+
+`classify-errors [limit] [since]` sends the `limit` most frequent signatures
+the rules leave unknown, 15 per request, each with a redacted excerpt of its
+latest failure (no email addresses, home directory names or long ids) and the
+tool's outcomes by runner and version, and stores one verdict per signature
+with a confidence and a short reason. A signature is never sent twice. It
+uses `CLASSIFY_MODEL` (default `claude-opus-5-5`) at low effort with structured
+output, a cached system prompt and the server-side fallback for refused
+requests, and needs `ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY_FILE`. It prints
+the tokens used. It sends stderr excerpts of users' jobs to the Anthropic API.
+
+### On the dashboard
+
+The **Causes** section shows failed jobs per day by cause (Claude's verdict
+where the rules say unknown), the most common signatures with why each got
+its cause, and two tables from outcomes alone: tool versions failing for most
+histories while other versions work (wrapper suspects), and tools failing on
+one runner while working on the others (destination suspects).
+
 ## Running as a systemd user service
 
 Keep the configuration in an environment file outside the checkout, with the
@@ -249,7 +294,7 @@ time, and the cursor survives restarts.
 
 ## Diagnostic dashboard
 
-`node dist/index.js dashboard` serves a dashboard with five sections. It only
+`node dist/index.js dashboard` serves a dashboard with six sections. It only
 reads the database and needs no Galaxy key, so it can run next to the tracker
 with the same environment file:
 
@@ -302,7 +347,7 @@ drawn lighter than events added by hand, and the header's **Events on
 charts** picker hides them.
 
 The optional third argument of `add` (and the second of `sections`) names the sections (`queue`, `outcomes`,
-`suspect`, `stuck`, `trends`, comma-separated) that start at the event by
+`suspect`, `stuck`, `trends`, `causes`, comma-separated) that start at the event by
 default, so the suspect section above only counts jobs that finished after
 the fix. A cutoff applies to what a section counts: jobs that finished, or
 snapshots taken, after it; in the stuck section, groups whose oldest job

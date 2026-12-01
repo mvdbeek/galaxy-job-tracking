@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 
 // Read-only queries behind the dashboard. Times are stored as ms since the
 // epoch (Prisma's SQLite DateTime), so they are compared and returned as
@@ -255,6 +255,7 @@ export const SECTIONS = [
   'suspect',
   'stuck',
   'trends',
+  'causes',
 ] as const;
 
 export interface DashboardEvent {
@@ -414,5 +415,195 @@ export async function dailyTrends(
       state: String(row.state),
       peak: num(row.peak),
     })),
+  };
+}
+
+// A failed job's cause: the rules', or Claude's verdict on its signature
+// where the rules say unknown.
+const EFFECTIVE_CAUSE = Prisma.sql`CASE
+  WHEN e.cause = 'unknown' AND s.cause IS NOT NULL THEN s.cause
+  ELSE COALESCE(e.cause, 'unclassified') END`;
+const CAUSE_SOURCE = Prisma.sql`CASE
+  WHEN e.cause = 'unknown' AND s.cause IS NOT NULL THEN 'claude'
+  WHEN e.cause IS NULL THEN 'none'
+  ELSE 'rules' END`;
+
+export interface CauseSignature {
+  signature: string | null;
+  toolId: string;
+  runners: string;
+  cause: string;
+  source: string;
+  basis: string | null;
+  jobs: number;
+  histories: number;
+  keyLine: string | null;
+  reason: string | null;
+  confidence: number | null;
+  jobId: string;
+}
+
+export interface Suspect {
+  toolId: string;
+  runner: string | null;
+  jobs: number;
+  errors: number;
+  errorHistories: number;
+  // The same tool's error rate elsewhere: other versions for a wrapper
+  // suspect, other runners for a runner suspect.
+  otherJobs: number;
+  otherErrors: number;
+}
+
+export interface Causes {
+  daily: Array<{ day: number; runner: string; cause: string; jobs: number }>;
+  signatures: CauseSignature[];
+  // Tool versions failing for most histories while other versions work.
+  wrapperSuspects: Suspect[];
+  // Tools failing on one runner while working on the others.
+  runnerSuspects: Suspect[];
+}
+
+const toolBaseOf = (toolId: string): string =>
+  toolId.includes('/repos/') ? toolId.replace(/\/[^/]+$/, '') : toolId;
+
+export async function causes(
+  prisma: PrismaClient,
+  since: number,
+  limit: number
+): Promise<Causes> {
+  const day = 24 * HOUR;
+  const daily = await prisma.$queryRaw<Raw[]>`
+    SELECT (j.updated_time / ${day}) * ${day} AS day,
+      COALESCE(j.job_runner_name, ${NOT_DISPATCHED}) AS runner,
+      ${EFFECTIVE_CAUSE} AS effective_cause, COUNT(*) AS jobs
+    FROM jobs j
+    LEFT JOIN job_errors e ON e.job_id = j.id
+    LEFT JOIN error_signatures s ON s.signature = e.signature
+    WHERE j.state = 'error' AND j.updated_time >= ${since}
+    GROUP BY day, runner, effective_cause
+    ORDER BY day, runner, effective_cause`;
+  const signatures = await prisma.$queryRaw<Raw[]>`
+    SELECT e.signature, j.tool_id,
+      GROUP_CONCAT(DISTINCT COALESCE(j.job_runner_name, ${NOT_DISPATCHED})) AS runners,
+      ${EFFECTIVE_CAUSE} AS effective_cause, ${CAUSE_SOURCE} AS source,
+      MAX(e.cause_basis) AS basis, COUNT(*) AS jobs,
+      COUNT(DISTINCT j.history_id) AS histories,
+      MAX(j.updated_time) AS last, j.id AS job_id,
+      COALESCE(e.key_line, s.key_line) AS key_line,
+      s.reason, s.confidence
+    FROM jobs j
+    JOIN job_errors e ON e.job_id = j.id
+    LEFT JOIN error_signatures s ON s.signature = e.signature
+    WHERE j.state = 'error' AND j.updated_time >= ${since}
+    GROUP BY e.signature
+    ORDER BY jobs DESC
+    LIMIT ${limit}`;
+  const versions = await prisma.$queryRaw<Raw[]>`
+    SELECT tool_id, COUNT(*) AS jobs, SUM(state = 'error') AS errors,
+      COUNT(DISTINCT CASE WHEN state = 'error' THEN history_id END) AS error_histories
+    FROM jobs
+    WHERE updated_time >= ${since} AND state IN ('ok', 'error')
+      AND job_runner_name IS NOT NULL
+    GROUP BY tool_id`;
+  const runners = await prisma.$queryRaw<Raw[]>`
+    SELECT tool_id, job_runner_name AS runner, COUNT(*) AS jobs,
+      SUM(state = 'error') AS errors,
+      COUNT(DISTINCT CASE WHEN state = 'error' THEN history_id END) AS error_histories
+    FROM jobs
+    WHERE updated_time >= ${since} AND state IN ('ok', 'error')
+      AND job_runner_name IS NOT NULL
+    GROUP BY tool_id, runner`;
+
+  // Wrapper: one version fails at least 80% of at least 10 jobs, in 3 or
+  // more histories, while the tool's other versions fail at most half.
+  const byBase = new Map<string, Raw[]>();
+  for (const row of versions) {
+    const base = toolBaseOf(String(row.tool_id));
+    byBase.set(base, [...(byBase.get(base) ?? []), row]);
+  }
+  const wrapperSuspects: Suspect[] = [];
+  for (const row of versions) {
+    const jobs = num(row.jobs);
+    const errors = num(row.errors);
+    if (jobs < 10 || errors / jobs < 0.8 || num(row.error_histories) < 3) {
+      continue;
+    }
+    const others = (byBase.get(toolBaseOf(String(row.tool_id))) ?? []).filter(
+      (other) => other.tool_id !== row.tool_id
+    );
+    const otherJobs = others.reduce((sum, o) => sum + num(o.jobs), 0);
+    const otherErrors = others.reduce((sum, o) => sum + num(o.errors), 0);
+    if (otherJobs > 0 && otherErrors / otherJobs > 0.5) {
+      continue;
+    }
+    wrapperSuspects.push({
+      toolId: String(row.tool_id),
+      runner: null,
+      jobs,
+      errors,
+      errorHistories: num(row.error_histories),
+      otherJobs,
+      otherErrors,
+    });
+  }
+
+  // Runner: the tool fails at least half of at least 5 jobs on one runner
+  // and at most a fifth of at least 10 on the others.
+  const byTool = new Map<string, Raw[]>();
+  for (const row of runners) {
+    const tool = String(row.tool_id);
+    byTool.set(tool, [...(byTool.get(tool) ?? []), row]);
+  }
+  const runnerSuspects: Suspect[] = [];
+  for (const row of runners) {
+    const jobs = num(row.jobs);
+    const errors = num(row.errors);
+    if (jobs < 5 || errors / jobs < 0.5) {
+      continue;
+    }
+    const others = (byTool.get(String(row.tool_id)) ?? []).filter(
+      (other) => other.runner !== row.runner
+    );
+    const otherJobs = others.reduce((sum, o) => sum + num(o.jobs), 0);
+    const otherErrors = others.reduce((sum, o) => sum + num(o.errors), 0);
+    if (otherJobs < 10 || otherErrors / otherJobs > 0.2) {
+      continue;
+    }
+    runnerSuspects.push({
+      toolId: String(row.tool_id),
+      runner: String(row.runner),
+      jobs,
+      errors,
+      errorHistories: num(row.error_histories),
+      otherJobs,
+      otherErrors,
+    });
+  }
+  const byErrors = (a: Suspect, b: Suspect): number => b.errors - a.errors;
+
+  return {
+    daily: daily.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      cause: String(row.effective_cause),
+      jobs: num(row.jobs),
+    })),
+    signatures: signatures.map((row) => ({
+      signature: str(row.signature),
+      toolId: String(row.tool_id),
+      runners: String(row.runners),
+      cause: String(row.effective_cause),
+      source: String(row.source),
+      basis: str(row.basis),
+      jobs: num(row.jobs),
+      histories: num(row.histories),
+      keyLine: str(row.key_line),
+      reason: str(row.reason),
+      confidence: row.confidence === null ? null : num(row.confidence),
+      jobId: String(row.job_id),
+    })),
+    wrapperSuspects: wrapperSuspects.sort(byErrors).slice(0, limit),
+    runnerSuspects: runnerSuspects.sort(byErrors).slice(0, limit),
   };
 }

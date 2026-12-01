@@ -44,6 +44,7 @@
       <a href="#suspect">Suspect successes</a>
       <a href="#stuck">Stuck jobs</a>
       <a href="#trends">Daily trends</a>
+      <a href="#causes">Causes</a>
     </nav>
 
     <main>
@@ -214,6 +215,54 @@
         </div>
         <h3>Per runner over the period</h3>
         <div class="table-wrap"><table id="trend-table"></table></div>
+      </section>
+      <section id="causes">
+        <h2>Why jobs fail</h2>
+        <p class="muted">
+          Each failure's cause: user (inputs or parameters), wrapper (the tool
+          wrapper or its container), infrastructure (the destination), resources
+          (memory or wall time), admin (refused by a TPV rule), or unknown.
+          Rules on the error text decide first; where they say unknown, Claude's
+          verdict on the error signature is used, if
+          <code>classify-errors</code> has asked for one. The suspect tables
+          come from outcomes alone, whatever the messages say.
+        </p>
+        <div class="controls inline">
+          <label
+            >From
+            <select id="cutoff-causes" class="cutoff"></select
+          ></label>
+          <label
+            >Runner
+            <select id="cause-runner">
+              <option value="">All runners</option>
+            </select>
+          </label>
+        </div>
+        <div class="grid">
+          <figure>
+            <figcaption>Failed jobs per day by cause</figcaption>
+            <div class="chart"><canvas id="cause-daily"></canvas></div>
+          </figure>
+        </div>
+        <h3>Most common error signatures</h3>
+        <p class="muted">
+          One row per tool and error line, with paths, numbers and quoted values
+          masked, so the same failure on different inputs counts once.
+        </p>
+        <div class="table-wrap"><table id="cause-signatures"></table></div>
+        <h3>Suspected wrapper bugs</h3>
+        <p class="muted">
+          Tool versions failing at least 80% of their jobs, in 3 or more
+          histories, while the tool's other versions fail at most half.
+        </p>
+        <div class="table-wrap"><table id="cause-wrapper"></table></div>
+        <h3>Suspected destination problems</h3>
+        <p class="muted">
+          Tools failing at least half their jobs on one runner and at most a
+          fifth on the others.
+        </p>
+        <div class="table-wrap"><table id="cause-runner-table"></table></div>
       </section>
     </main>
 
