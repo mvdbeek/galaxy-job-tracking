@@ -71,6 +71,15 @@ model JobError {
   toolStdout    String?  @map("tool_stdout")
   errorType     String?  @map("error_type")
   errorMessage  String?  @map("error_message")
+  // Why it failed (user, wrapper, infrastructure, resources, admin,
+  // unknown) by the rules in error-cause.ts, and the rule that decided.
+  cause         String?
+  causeBasis    String?  @map("cause_basis")
+  // Tool (without version) and normalized key line, hashed: the same
+  // failure on different inputs shares it. See error_signatures.
+  signature     String?
+  // The normalized key line the signature hashes, to show.
+  keyLine       String?  @map("key_line")
   createdAt     DateTime @default(now()) @map("created_at")
 
   // Relations
@@ -78,6 +87,8 @@ model JobError {
 
   @@map("job_errors")
   @@index([errorType])
+  @@index([cause])
+  @@index([signature])
 }
 
 model JobMetric {
@@ -200,4 +211,20 @@ model DashboardEvent {
 
   @@map("dashboard_events")
   @@index([time])
+}
+
+// Claude's verdict on an error signature the rules leave unknown, from
+// `classify-errors`; asked once per signature.
+model ErrorSignature {
+  signature    String   @id
+  toolId       String   @map("tool_id")
+  keyLine      String   @map("key_line")
+  cause        String
+  // 0 to 1, as Claude rates it.
+  confidence   Float
+  reason       String
+  model        String
+  classifiedAt DateTime @default(now()) @map("classified_at")
+
+  @@map("error_signatures")
 }

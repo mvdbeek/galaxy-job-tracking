@@ -7,6 +7,7 @@ import {
 import { database, type JobOutputRecord } from './database';
 import { config } from '../config';
 import { categorizeError, extractErrorMessage } from './error-classifier';
+import { classifyCause, errorSignature } from './error-cause';
 import { planWindows } from './job-windows';
 import { parseGalaxyDateTime } from '../utils/galaxy-time';
 import { DISCOVERED_OUTPUT_PREFIX } from '../utils/output-name';
@@ -158,7 +159,15 @@ export class JobFetcherService {
     result.totalJobsFetched = jobs.length;
     // Tools whose undispatched failures already had details fetched in this
     // window; see the comment where it is used.
-    const sampledUndispatched = new Set<string>();
+    const sampledUndispatched = new Map<
+      string,
+      {
+        cause: string;
+        signature: string;
+        keyLine: string;
+        jobId: string;
+      } | null
+    >();
     console.log(
       `Fetched ${jobs.length} terminal jobs for time window ${startTime.toISOString()} to ${endTime.toISOString()}`
     );
@@ -190,14 +199,23 @@ export class JobFetcherService {
         const dispatched = Boolean(job.job_runner_name);
         if (job.state === 'error' && !dispatched) {
           if (sampledUndispatched.has(job.tool_id)) {
-            await database.storeUndispatchedError(job.id);
+            await database.storeUndispatchedError(
+              job.id,
+              sampledUndispatched.get(job.tool_id) ?? null
+            );
             result.undispatchedSkipped++;
             continue;
           }
-          sampledUndispatched.add(job.tool_id);
+          // Null until the sample's details are in, e.g. if the fetch fails.
+          sampledUndispatched.set(job.tool_id, null);
         }
         try {
-          await this.fetchJobDetails(job, { withDestination: dispatched });
+          const error = await this.fetchJobDetails(job, {
+            withDestination: dispatched,
+          });
+          if (!dispatched && error) {
+            sampledUndispatched.set(job.tool_id, { ...error, jobId: job.id });
+          }
           result.detailsFetched++;
         } catch (error) {
           result.errors.push({ jobId: job.id, error: errorMessage(error) });
@@ -213,10 +231,12 @@ export class JobFetcherService {
     return result;
   }
 
+  // Stores the job's details and returns its error's cause and signature,
+  // or null for a job that did not fail.
   private async fetchJobDetails(
-    job: Pick<GalaxyJob, 'id' | 'state'>,
+    job: Pick<GalaxyJob, 'id' | 'state' | 'tool_id' | 'job_runner_name'>,
     { withDestination = true } = {}
-  ): Promise<void> {
+  ): Promise<{ cause: string; signature: string; keyLine: string } | null> {
     const response = await galaxyClient.getJobDetails(job.id);
     const details = {
       ...response,
@@ -228,6 +248,21 @@ export class JobFetcherService {
     const metrics = details.job_metrics ?? [];
     const outputIds = datasetOutputs(Object.entries(details.outputs ?? {}));
     const outputs = job.state === 'ok' ? await this.outputSizes(outputIds) : [];
+    const errorType = categorizeError(details);
+    const errorText = extractErrorMessage(details);
+    const texts = [
+      details.tool_stderr,
+      details.job_stderr,
+      details.tool_stdout,
+      errorText,
+      details.info,
+    ];
+    const cause = classifyCause({
+      runner: job.job_runner_name ?? null,
+      errorType,
+      texts,
+    });
+    const { signature, key } = errorSignature(job.tool_id, texts);
 
     await database.storeJobDetails(job.id, {
       info: details.info,
@@ -244,11 +279,18 @@ export class JobFetcherService {
               jobStdout: details.job_stdout || null,
               toolStderr: details.tool_stderr || null,
               toolStdout: details.tool_stdout || null,
-              errorType: categorizeError(details),
-              errorMessage: extractErrorMessage(details),
+              errorType,
+              errorMessage: errorText,
+              cause: cause.cause,
+              causeBasis: cause.basis,
+              signature,
+              keyLine: key,
             }
           : null,
     });
+    return job.state === 'error'
+      ? { cause: cause.cause, signature, keyLine: key }
+      : null;
   }
 
   // No job endpoint returns job.info; a failed job's outputs carry it.

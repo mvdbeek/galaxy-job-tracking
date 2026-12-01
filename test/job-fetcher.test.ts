@@ -292,6 +292,10 @@ describe('JobFetcherService.fetchNewJobs', () => {
     );
     assert.equal(error.toolStdout, 'running\n');
     assert.equal(error.jobStdout, null);
+    // Why it failed, and the rule that says so.
+    assert.equal(error.cause, 'resources');
+    assert.equal(error.causeBasis, 'type:memory_limit_reached');
+    assert.match(error.signature ?? '', /^[0-9a-f]{16}$/);
 
     const cursor = await database.getLastProcessedTime('job-fetcher');
     assert.equal(cursor?.toISOString(), '2026-11-21T12:00:00.000Z');
@@ -438,6 +442,18 @@ describe('JobFetcherService.fetchNewJobs', () => {
       where: { jobId: { in: failed.map((job) => job.id) } },
       orderBy: { jobId: 'asc' },
     });
+    // The skipped ones take the cause and signature of the job of their tool
+    // whose details were fetched.
+    const sample = errors.find((e) => e.jobId === failed[2].id);
+    assert.deepEqual(
+      errors
+        .filter((e) => e.jobId === failed[0].id || e.jobId === failed[1].id)
+        .map((e) => [e.cause, e.causeBasis, e.signature]),
+      [
+        ['admin', `sampled:${failed[2].id}`, sample?.signature],
+        ['admin', `sampled:${failed[2].id}`, sample?.signature],
+      ]
+    );
     assert.deepEqual(
       errors.map((e) => [e.jobId, e.errorType, e.errorMessage !== null]),
       [

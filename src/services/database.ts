@@ -37,6 +37,35 @@ export interface DashboardEventRecord {
   sections: string[];
 }
 
+// A stored job, shaped like the listing for fetching its details again.
+export interface DetailJob {
+  id: string;
+  state: string;
+  tool_id: string;
+  job_runner_name: string | null;
+}
+
+const DETAIL_JOB_SELECT = {
+  id: true,
+  state: true,
+  toolId: true,
+  jobRunnerName: true,
+} as const;
+
+function toDetailJob(job: {
+  id: string;
+  state: string;
+  toolId: string;
+  jobRunnerName: string | null;
+}): DetailJob {
+  return {
+    id: job.id,
+    state: job.state,
+    tool_id: job.toolId,
+    job_runner_name: job.jobRunnerName,
+  };
+}
+
 export class DatabaseService {
   private prisma: PrismaClient;
 
@@ -119,7 +148,17 @@ export class DatabaseService {
    * it is counted. Its message is unknown; the same tool's other
    * undispatched failures in that window include one with details.
    */
-  async storeUndispatchedError(jobId: string): Promise<void> {
+  async storeUndispatchedError(
+    jobId: string,
+    // Taken from the job of the same tool whose details were fetched in the
+    // same window, if any.
+    sampled: {
+      cause: string;
+      signature: string;
+      keyLine: string;
+      jobId: string;
+    } | null
+  ): Promise<void> {
     const error = {
       jobStderr: null,
       jobStdout: null,
@@ -127,6 +166,10 @@ export class DatabaseService {
       toolStdout: null,
       errorType: 'not_dispatched',
       errorMessage: null,
+      cause: sampled?.cause ?? 'unknown',
+      causeBasis: sampled ? `sampled:${sampled.jobId}` : 'not-dispatched',
+      signature: sampled?.signature ?? null,
+      keyLine: sampled?.keyLine ?? null,
     };
     await this.prisma.$transaction([
       this.prisma.job.update({
@@ -144,17 +187,18 @@ export class DatabaseService {
   async getJobsWithFailedDetails(
     since: Date,
     limit: number
-  ): Promise<Array<{ id: string; state: string }>> {
-    return this.prisma.job.findMany({
+  ): Promise<DetailJob[]> {
+    const jobs = await this.prisma.job.findMany({
       where: {
         detailsFetchedAt: null,
         detailsError: { not: null },
         updatedTime: { gte: since },
       },
-      select: { id: true, state: true },
+      select: DETAIL_JOB_SELECT,
       orderBy: { updatedTime: 'asc' },
       take: limit,
     });
+    return jobs.map(toDetailJob);
   }
 
   /**
@@ -164,17 +208,18 @@ export class DatabaseService {
   async getErrorsWithoutToolStderr(
     runner: string,
     since: Date
-  ): Promise<Array<{ id: string; state: string }>> {
-    return this.prisma.job.findMany({
+  ): Promise<DetailJob[]> {
+    const jobs = await this.prisma.job.findMany({
       where: {
         state: 'error',
         jobRunnerName: runner,
         updatedTime: { gte: since },
         jobErrors: { some: { toolStderr: null } },
       },
-      select: { id: true, state: true },
+      select: DETAIL_JOB_SELECT,
       orderBy: { updatedTime: 'asc' },
     });
+    return jobs.map(toDetailJob);
   }
 
   /**
@@ -198,6 +243,10 @@ export class DatabaseService {
         toolStdout: string | null;
         errorType: string;
         errorMessage: string;
+        cause: string;
+        causeBasis: string;
+        signature: string;
+        keyLine: string;
       } | null;
     }
   ): Promise<void> {

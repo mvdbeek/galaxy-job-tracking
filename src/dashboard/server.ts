@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import {
+  causes,
   dailyTrends,
   listDashboardEvents,
   outcomes,
@@ -91,6 +92,8 @@ export function createDashboardServer(
         );
       case '/api/errors':
         return topErrors(prisma, since(), limit);
+      case '/api/causes':
+        return causes(prisma, since(), limit);
       case '/api/suspect':
         return suspectSuccesses(prisma, since(), limit);
       case '/api/daily': {

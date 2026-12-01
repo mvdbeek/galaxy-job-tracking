@@ -9,6 +9,12 @@ import { PrismaClient } from '@prisma/client';
 import { createDashboardServer } from './dashboard/server';
 import { SECTIONS, listDashboardEvents } from './dashboard/queries';
 import { defaultPaths, readDeploys } from './services/git-events';
+import { reclassifyErrors } from './services/reclassify';
+import {
+  classifyClusters,
+  storeVerdicts,
+  unclassifiedClusters,
+} from './services/llm-classifier';
 import { config, validateConfig, validateDashboardConfig } from './config';
 
 async function main(): Promise<void> {
@@ -16,7 +22,7 @@ async function main(): Promise<void> {
   const command = args[0];
 
   try {
-    if (command === 'dashboard' || command === 'events') {
+    if (['dashboard', 'events', 'reclassify', 'classify-errors'].includes(command)) {
       validateDashboardConfig();
     } else {
       validateConfig();
@@ -91,6 +97,14 @@ async function main(): Promise<void> {
 
       case 'events':
         await manageEvents(args.slice(1));
+        break;
+
+      case 'reclassify':
+        await reclassify();
+        break;
+
+      case 'classify-errors':
+        await classifyErrors(args.slice(1));
         break;
 
       case 'refetch-errors': {
@@ -510,6 +524,72 @@ async function manageEvents(args: string[]): Promise<void> {
   }
 }
 
+// Recomputes every error's cause and signature; no Galaxy requests.
+async function reclassify(): Promise<void> {
+  const prisma = new PrismaClient();
+  try {
+    const counts = await reclassifyErrors(prisma, (done) => {
+      if (done % 10000 === 0) {
+        console.log(`  ${done} errors`);
+      }
+    });
+    for (const [cause, n] of Object.entries(counts).sort((a, b) => b[1] - a[1])) {
+      console.log(`${cause.padEnd(16)} ${n}`);
+    }
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
+// classify-errors [limit] [since] [--dry-run]: Claude's call on the most
+// frequent error signatures the rules leave unknown.
+async function classifyErrors(args: string[]): Promise<void> {
+  const dryRun = args.includes('--dry-run');
+  const [limitArg, sinceArg] = args.filter((a) => a !== '--dry-run');
+  const limit = Number(limitArg ?? 30);
+  const since = sinceArg
+    ? new Date(sinceArg)
+    : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  if (!Number.isInteger(limit) || limit < 1 || Number.isNaN(since.getTime())) {
+    throw new Error('Usage: classify-errors [limit] [since] [--dry-run]');
+  }
+  const model = process.env.CLASSIFY_MODEL || 'claude-opus-5-5';
+  const batchSize = parseInt(process.env.CLASSIFY_BATCH_SIZE || '15', 10);
+  const prisma = new PrismaClient();
+  try {
+    const clusters = await unclassifiedClusters(prisma, since, limit);
+    const jobs = clusters.reduce((sum, c) => sum + c.jobs, 0);
+    console.log(
+      `${clusters.length} unclassified signatures since ${since.toISOString()}, covering ${jobs} failed jobs`
+    );
+    if (dryRun) {
+      for (const c of clusters) {
+        console.log(`${String(c.jobs).padStart(6)}  ${c.toolId.split('/').slice(-1)[0]}  ${c.keyLine}`);
+      }
+      const chars = JSON.stringify(clusters).length;
+      console.log(
+        `Would send ${Math.ceil(clusters.length / batchSize)} requests to ${model}, about ${Math.round(chars / 4 / 1000)}k input tokens`
+      );
+      return;
+    }
+    const result = await classifyClusters(clusters, { model, batchSize });
+    await storeVerdicts(prisma, clusters, result.verdicts, model);
+    const counts: Record<string, number> = {};
+    for (const v of result.verdicts) {
+      counts[v.cause] = (counts[v.cause] ?? 0) + 1;
+    }
+    console.log(
+      `${result.verdicts.length} verdicts from ${result.requests} requests (${result.refusals} refused): ` +
+        Object.entries(counts).map(([c, n]) => `${c} ${n}`).join(', ')
+    );
+    console.log(
+      `Tokens: ${result.inputTokens} input (+${result.cachedInputTokens} from cache), ${result.outputTokens} output`
+    );
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
 // Serves the diagnostic dashboard until stopped. Only reads the database.
 function serveDashboard(): void {
   const prisma = new PrismaClient();
@@ -563,6 +643,16 @@ Commands:
                                  for usegalaxy-playbook and infrastructure-playbook,
                                  the paths that reach Main
   events remove <id>
+  reclassify                     Recompute every error's cause (user, wrapper,
+                                 infrastructure, resources, admin, unknown) and
+                                 signature from the stored stderr; no Galaxy requests
+  classify-errors [limit] [since] [--dry-run]
+                                 Ask Claude about the [limit] (30) most frequent
+                                 signatures the rules leave unknown since [since]
+                                 (30 days); each is asked once. Sends redacted
+                                 stderr excerpts to the Anthropic API
+                                 (ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_FILE;
+                                 CLASSIFY_MODEL, default claude-opus-5-5)
   dashboard                      Serve the diagnostic dashboard (read-only) on
                                  DASHBOARD_HOST:DASHBOARD_PORT (default 127.0.0.1:8090)
 

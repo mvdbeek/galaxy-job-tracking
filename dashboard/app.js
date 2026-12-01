@@ -39,7 +39,16 @@ const state = {
   // Sections whose cutoff the viewer picked, so a refresh keeps it.
   pickedCutoff: new Set(),
 };
-const SECTIONS = ['queue', 'outcomes', 'suspect', 'stuck', 'trends'];
+const SECTIONS = ['queue', 'outcomes', 'suspect', 'stuck', 'trends', 'causes'];
+const CAUSE_COLORS = {
+  user: '#2f6fdf',
+  wrapper: '#d9622b',
+  infrastructure: '#d64545',
+  resources: '#c9a227',
+  admin: '#9b51e0',
+  unknown: '#9a9a93',
+  unclassified: '#c8c8c2',
+};
 
 function $(id) {
   return document.getElementById(id);
@@ -634,6 +643,115 @@ async function loadTrends() {
   );
 }
 
+// ---- causes -------------------------------------------------------------
+
+function failedOf(errors, jobs) {
+  return `${errors.toLocaleString()} / ${jobs.toLocaleString()} (${pct(errors, jobs)})`;
+}
+
+async function loadCauses(hours) {
+  const data = await getJson(
+    `/api/causes?hours=${Math.max(hours, 168)}&limit=40${fromParam('causes')}`
+  );
+  const select = $('cause-runner');
+  const runners = [...new Set(data.daily.map((r) => r.runner))].sort();
+  const chosen = select.value;
+  select.replaceChildren(new Option('All runners', ''));
+  for (const r of runners) select.appendChild(new Option(r, r));
+  select.value = runners.includes(chosen) ? chosen : '';
+  const rows = select.value
+    ? data.daily.filter((r) => r.runner === select.value)
+    : data.daily;
+  const days = dayRange(data.daily.map((r) => r.day));
+  const order = Object.keys(CAUSE_COLORS).filter((c) =>
+    rows.some((r) => r.cause === c)
+  );
+  lineChart(
+    'cause-daily',
+    days.map(fmtDay),
+    stackByKey(
+      rows,
+      days,
+      'cause',
+      'jobs',
+      (c) => CAUSE_COLORS[c] || '#888',
+      order
+    ),
+    { type: 'bar', stacked: true, times: days }
+  );
+
+  const signatures = select.value
+    ? data.signatures.filter((s) => s.runners.split(',').includes(select.value))
+    : data.signatures;
+  renderTable(
+    'cause-signatures',
+    [
+      { title: 'Jobs', value: (s) => s.jobs, cls: 'num' },
+      { title: 'Histories', value: (s) => s.histories, cls: 'num' },
+      {
+        title: 'Cause',
+        value: (s) => {
+          const span = document.createElement('span');
+          span.textContent = s.cause;
+          span.style.color = CAUSE_COLORS[s.cause] || '';
+          span.style.fontWeight = '600';
+          return span;
+        },
+      },
+      {
+        title: 'Why',
+        value: (s) =>
+          s.source === 'claude'
+            ? `Claude (${Math.round((s.confidence ?? 0) * 100)}%): ${s.reason ?? ''}`
+            : s.basis || '',
+        cls: 'msg',
+      },
+      { title: 'Tool', value: (s) => shortTool(s.toolId), cls: 'tool' },
+      { title: 'Runners', value: (s) => s.runners },
+      { title: 'Error line', value: (s) => s.keyLine || '', cls: 'msg' },
+      { title: 'Latest job', value: (s) => jobLink(s.jobId) },
+    ],
+    signatures,
+    'No failed jobs in this period.'
+  );
+  renderTable(
+    'cause-wrapper',
+    [
+      { title: 'Tool', value: (s) => shortTool(s.toolId), cls: 'tool' },
+      { title: 'Failed', value: (s) => failedOf(s.errors, s.jobs), cls: 'num' },
+      { title: 'Histories', value: (s) => s.errorHistories, cls: 'num' },
+      {
+        title: 'Other versions',
+        value: (s) =>
+          s.otherJobs ? failedOf(s.otherErrors, s.otherJobs) : 'none run',
+        cls: 'num',
+      },
+    ],
+    data.wrapperSuspects,
+    'No tool version stands out.'
+  );
+  renderTable(
+    'cause-runner-table',
+    [
+      { title: 'Tool', value: (s) => shortTool(s.toolId), cls: 'tool' },
+      { title: 'Runner', value: (s) => s.runner },
+      {
+        title: 'Failed there',
+        value: (s) => failedOf(s.errors, s.jobs),
+        cls: 'num',
+      },
+      { title: 'Histories', value: (s) => s.errorHistories, cls: 'num' },
+      {
+        title: 'Elsewhere',
+        value: (s) => failedOf(s.otherErrors, s.otherJobs),
+        cls: 'num',
+      },
+    ],
+    data.runnerSuspects,
+    'No tool fails on one runner only.'
+  );
+}
+
 async function loadAll() {
   const hours = Number($('range').value);
   $('status').textContent = 'Loading…';
@@ -650,6 +768,7 @@ async function loadAll() {
       loadSuspect(hours),
       loadStuck(),
       loadTrends(),
+      loadCauses(hours),
     ]);
     $('status').textContent =
       `${state.galaxyUrl} · updated ${fmtTime(Date.now())} UTC · refreshes every 5 min`;
@@ -708,12 +827,18 @@ function init() {
     reloadTrends();
   });
   $('trend-runner').addEventListener('change', reloadTrends);
+  $('cause-runner').addEventListener('change', () =>
+    loadCauses(Number($('range').value)).catch(
+      (e) => ($('status').textContent = e.message)
+    )
+  );
   const loaders = {
     queue: () => loadQueue(Number($('range').value)),
     outcomes: () => loadOutcomes(Number($('range').value)),
     suspect: () => loadSuspect(Number($('range').value)),
     stuck: loadStuck,
     trends: loadTrends,
+    causes: () => loadCauses(Number($('range').value)),
   };
   for (const section of SECTIONS) {
     $(`cutoff-${section}`).addEventListener('change', () => {
