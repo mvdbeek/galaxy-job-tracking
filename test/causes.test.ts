@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { PrismaClient } from '@prisma/client';
-import type Anthropic from '@anthropic-ai/sdk';
 import { database } from '../src/services/database';
 import { reclassifyErrors } from '../src/services/reclassify';
 import {
@@ -136,64 +135,67 @@ describe('error causes', () => {
     });
     assert.doesNotMatch(fasttree.excerpt, /example\.org|xalt/);
 
-    const requests: Array<Record<string, unknown>> = [];
-    const fake = {
-      beta: {
-        messages: {
-          create: async (params: Record<string, unknown>) => {
-            requests.push(params);
-            return {
-              stop_reason: 'end_turn',
-              usage: {
-                input_tokens: 900,
-                cache_read_input_tokens: 600,
-                output_tokens: 80,
-              },
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    verdicts: [
-                      {
-                        id: 0,
-                        cause: 'user',
-                        confidence: 0.8,
-                        reason: 'Input alignment issue.',
-                      },
-                      // Out of range ids and unknown causes are dropped.
-                      { id: 5, cause: 'user', confidence: 1, reason: 'x' },
-                    ],
-                  }),
-                },
-              ],
-            };
-          },
+    // A stand-in for `claude -p --output-format json`.
+    const runs: Array<{ args: string[]; input: string }> = [];
+    const fakeClaude = async (
+      args: string[],
+      input: string
+    ): Promise<string> => {
+      runs.push({ args, input });
+      return JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        total_cost_usd: 0.012,
+        usage: {
+          input_tokens: 900,
+          cache_read_input_tokens: 600,
+          output_tokens: 80,
         },
-      },
-    } as unknown as Anthropic;
+        structured_output: {
+          verdicts: [
+            {
+              id: 0,
+              cause: 'user',
+              confidence: 0.8,
+              reason: 'Input alignment issue.',
+            },
+            // Out of range ids are dropped.
+            { id: 5, cause: 'user', confidence: 1, reason: 'x' },
+          ],
+        },
+      });
+    };
 
     const result = await classifyClusters(
       clusters,
-      { model: 'claude-opus-5-5', batchSize: 15 },
-      fake
+      { model: 'opus', batchSize: 15 },
+      fakeClaude
     );
-    assert.equal(requests.length, 1);
-    const [request] = requests;
-    assert.equal(request.model, 'claude-opus-5-5');
-    assert.equal(request.fallbacks, 'default');
-    assert.deepEqual(
-      (request.output_config as { effort: string }).effort,
-      'low'
-    );
+    assert.equal(runs.length, 1);
+    const [{ args, input }] = runs;
+    const flag = (name: string): string | undefined =>
+      args[args.indexOf(name) + 1];
+    assert.equal(args[0], '-p');
+    assert.equal(flag('--output-format'), 'json');
+    assert.equal(flag('--model'), 'opus');
+    assert.equal(flag('--effort'), 'low');
+    // No tools, MCP servers, customizations or saved session.
+    assert.equal(flag('--tools'), '');
+    for (const option of [
+      '--strict-mcp-config',
+      '--safe-mode',
+      '--no-session-persistence',
+    ]) {
+      assert.ok(args.includes(option), option);
+    }
     assert.equal(
-      (request.output_config as { format: { type: string } }).format.type,
-      'json_schema'
+      JSON.parse(flag('--json-schema') ?? '{}').required[0],
+      'verdicts'
     );
-    const system = request.system as Array<{ cache_control?: unknown }>;
-    assert.deepEqual(system[0].cache_control, { type: 'ephemeral' });
-    const content = (request.messages as Array<{ content: string }>)[0].content;
-    assert.doesNotMatch(content, /example\.org/);
-    assert.match(content, /This sequence may be truncated/);
+    assert.match(flag('--system-prompt') ?? '', /usegalaxy\.org/);
+    assert.doesNotMatch(input, /example\.org/);
+    assert.match(input, /This sequence may be truncated/);
 
     assert.deepEqual(result.verdicts, [
       {
@@ -204,8 +206,22 @@ describe('error causes', () => {
       },
     ]);
     assert.equal(result.cachedInputTokens, 600);
+    assert.equal(result.costUsd, 0.012);
 
-    await storeVerdicts(prisma, clusters, result.verdicts, 'claude-opus-5-5');
+    // A failed run counts as such and gives no verdicts.
+    const failed = await classifyClusters(
+      clusters,
+      { batchSize: 15 },
+      async () =>
+        JSON.stringify({
+          type: 'result',
+          subtype: 'error_max_budget_usd',
+          is_error: true,
+        })
+    );
+    assert.deepEqual([failed.failures, failed.verdicts], [1, []]);
+
+    await storeVerdicts(prisma, clusters, result.verdicts, 'opus');
     assert.deepEqual(await unclassifiedClusters(prisma, since, 10), []);
   });
 

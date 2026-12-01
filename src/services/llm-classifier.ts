@@ -1,13 +1,16 @@
-import Anthropic from '@anthropic-ai/sdk';
-import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import { CAUSES, keyLine, normalizeLine, toolBase } from './error-cause';
 
-// Claude's call on error signatures the rules leave unknown. Errors are
+// Claude's call on error signatures the rules leave unknown, through
+// `claude -p` (Claude Code's print mode, with its own login). Errors are
 // compacted to one signature per tool and normalized key line, the most
-// frequent are sent in batches with a short excerpt and the tool's
-// outcome statistics, and each verdict is stored, so a signature is never
-// sent twice.
+// frequent are sent in batches with a short excerpt and the tool's outcome
+// statistics, and each verdict is stored, so a signature is never sent
+// twice.
 
 const SYSTEM_PROMPT = `You classify why jobs failed on usegalaxy.org, a public Galaxy server that runs bioinformatics tools for many users on several destinations: slurm (local cluster), jetstream2 (cloud, Pulsar), and the HPC Pulsars expanse, stampede3, anvil and vista.
 
@@ -198,26 +201,97 @@ export interface ClassifyResult {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
-  refusals: number;
+  costUsd: number;
+  // Runs Claude Code reported as failed (an error or a refusal).
+  failures: number;
 }
 
-// The key from ANTHROPIC_API_KEY_FILE, like GALAXY_API_KEY_FILE; otherwise
-// the SDK's own lookup (ANTHROPIC_API_KEY, an `ant auth login` profile).
-function client(): Anthropic {
-  const file = process.env.ANTHROPIC_API_KEY_FILE;
-  return file
-    ? new Anthropic({ apiKey: readFileSync(file, 'utf8').trim() })
-    : new Anthropic();
+// Runs `claude` with these arguments and stdin, and resolves with stdout.
+export type ClaudeRunner = (args: string[], input: string) => Promise<string>;
+
+const RUN_TIMEOUT_MS = 10 * 60 * 1000;
+
+// `claude -p` in an empty directory of its own, so no project's CLAUDE.md
+// or settings reach the prompt; --safe-mode leaves out the user's
+// customizations too.
+export const runClaude: ClaudeRunner = (args, input) =>
+  new Promise((resolve, reject) => {
+    const cwd = join(tmpdir(), 'galaxy-job-tracking-classify');
+    mkdirSync(cwd, { recursive: true });
+    const child = spawn(process.env.CLAUDE_BIN || 'claude', args, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: RUN_TIMEOUT_MS,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(stdout);
+      } else {
+        reject(
+          new Error(
+            `claude exited with ${code}: ${(stderr || stdout).slice(-500)}`
+          )
+        );
+      }
+    });
+    child.stdin.end(input);
+  });
+
+// The fields of `claude -p --output-format json` used here.
+interface ClaudeResult {
+  is_error?: boolean;
+  subtype?: string;
+  result?: string;
+  structured_output?: unknown;
+  total_cost_usd?: number;
+  usage?: {
+    input_tokens?: number;
+    cache_read_input_tokens?: number;
+    output_tokens?: number;
+  };
+}
+
+export function claudeArgs(model: string | undefined): string[] {
+  const args = [
+    '-p',
+    '--output-format',
+    'json',
+    '--json-schema',
+    JSON.stringify(OUTPUT_SCHEMA),
+    '--system-prompt',
+    SYSTEM_PROMPT,
+    // A classification needs no tools, MCP servers, customizations or
+    // saved session.
+    '--tools',
+    '',
+    '--strict-mcp-config',
+    '--safe-mode',
+    '--no-session-persistence',
+    '--effort',
+    'low',
+  ];
+  if (model) {
+    args.push('--model', model);
+  }
+  if (process.env.CLASSIFY_MAX_BUDGET_USD) {
+    args.push('--max-budget-usd', process.env.CLASSIFY_MAX_BUDGET_USD);
+  }
+  return args;
 }
 
 /**
- * Asks Claude for the cause of each cluster, `batchSize` per request.
- * Verdicts are returned, not stored; see storeVerdicts.
+ * Asks Claude, through `claude -p`, for the cause of each cluster,
+ * `batchSize` per run. Verdicts are returned, not stored; see storeVerdicts.
  */
 export async function classifyClusters(
   clusters: Cluster[],
-  options: { model: string; batchSize: number },
-  api: Anthropic = client()
+  options: { model?: string; batchSize: number },
+  run: ClaudeRunner = runClaude
 ): Promise<ClassifyResult> {
   const result: ClassifyResult = {
     verdicts: [],
@@ -225,8 +299,10 @@ export async function classifyClusters(
     inputTokens: 0,
     cachedInputTokens: 0,
     outputTokens: 0,
-    refusals: 0,
+    costUsd: 0,
+    failures: 0,
   };
+  const args = claudeArgs(options.model);
   for (let i = 0; i < clusters.length; i += options.batchSize) {
     const batch = clusters.slice(i, i + options.batchSize);
     const payload = batch.map((c, id) => ({
@@ -241,49 +317,34 @@ export async function classifyClusters(
       tool_by_version: c.toolByVersion,
       excerpt: c.excerpt,
     }));
-    const response = await api.beta.messages.create({
-      model: options.model,
-      max_tokens: 16000,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
-      output_config: {
-        effort: 'low',
-        format: { type: 'json_schema', schema: OUTPUT_SCHEMA },
-      },
-      system: [
-        {
-          type: 'text',
-          text: SYSTEM_PROMPT,
-          cache_control: { type: 'ephemeral' },
-        },
-      ],
-      messages: [
-        {
-          role: 'user',
-          content: `Classify these ${batch.length} error clusters:\n${JSON.stringify(payload)}`,
-        },
-      ],
-    });
+    const output = await run(
+      args,
+      `Classify these ${batch.length} error clusters:\n${JSON.stringify(payload)}`
+    );
     result.requests++;
-    result.inputTokens += response.usage.input_tokens;
-    result.cachedInputTokens += response.usage.cache_read_input_tokens ?? 0;
-    result.outputTokens += response.usage.output_tokens;
-    if (response.stop_reason === 'refusal') {
-      result.refusals++;
+    const response = JSON.parse(output) as ClaudeResult;
+    result.inputTokens += response.usage?.input_tokens ?? 0;
+    result.cachedInputTokens += response.usage?.cache_read_input_tokens ?? 0;
+    result.outputTokens += response.usage?.output_tokens ?? 0;
+    result.costUsd += response.total_cost_usd ?? 0;
+    if (
+      response.is_error ||
+      (response.subtype && response.subtype !== 'success')
+    ) {
+      result.failures++;
       continue;
     }
-    const text = response.content
-      .map((block) => (block.type === 'text' ? block.text : ''))
-      .join('');
-    const parsed = JSON.parse(text) as {
-      verdicts: Array<{
+    // The validated object, or the text if this CLI only returns that.
+    const structured = (response.structured_output ??
+      JSON.parse(response.result ?? '{}')) as {
+      verdicts?: Array<{
         id: number;
         cause: string;
         confidence: number;
         reason: string;
       }>;
     };
-    for (const v of parsed.verdicts) {
+    for (const v of structured.verdicts ?? []) {
       const cluster = batch[v.id];
       if (!cluster || !(CAUSES as readonly string[]).includes(v.cause)) {
         continue;
@@ -291,8 +352,8 @@ export async function classifyClusters(
       result.verdicts.push({
         signature: cluster.signature,
         cause: v.cause,
-        confidence: Math.min(Math.max(v.confidence, 0), 1),
-        reason: v.reason.slice(0, 300),
+        confidence: Math.min(Math.max(Number(v.confidence) || 0, 0), 1),
+        reason: String(v.reason ?? '').slice(0, 300),
       });
     }
   }
