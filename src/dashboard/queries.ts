@@ -263,6 +263,9 @@ export interface DashboardEvent {
   label: string;
   // Sections that start at this event by default.
   sections: string[];
+  // repository@commit for deploys imported from git, else null.
+  source: string | null;
+  url: string | null;
 }
 
 export async function listDashboardEvents(
@@ -276,6 +279,8 @@ export async function listDashboardEvents(
     time: event.time.getTime(),
     label: event.label,
     sections: event.sections ? event.sections.split(',') : [],
+    source: event.source,
+    url: event.url,
   }));
 }
 

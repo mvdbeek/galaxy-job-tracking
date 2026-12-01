@@ -8,6 +8,7 @@ import { jobFetcher } from './services/job-fetcher';
 import { PrismaClient } from '@prisma/client';
 import { createDashboardServer } from './dashboard/server';
 import { SECTIONS, listDashboardEvents } from './dashboard/queries';
+import { defaultPaths, readDeploys } from './services/git-events';
 import { config, validateConfig, validateDashboardConfig } from './config';
 
 async function main(): Promise<void> {
@@ -410,12 +411,66 @@ async function refetchErrors(runner: string, since?: string): Promise<void> {
   await database.disconnect();
 }
 
-// events [list] | events add <time> <label> [sections] | events remove <id>
+function parseSections(value: string): string[] {
+  const list = value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const unknown = list.filter(
+    (s) => !(SECTIONS as readonly string[]).includes(s)
+  );
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown section(s) ${unknown.join(', ')}; use ${SECTIONS.join(', ')}`
+    );
+  }
+  return list;
+}
+
+// events [list] | add <time> <label> [sections] | sections <id> [sections]
+// | import <checkout> [since] [paths] | remove <id>
 async function manageEvents(args: string[]): Promise<void> {
   const [action = 'list', ...rest] = args;
   await database.connect();
   try {
-    if (action === 'add') {
+    if (action === 'import') {
+      const [dir, sinceArg, pathsArg] = rest;
+      if (!dir) {
+        throw new Error('Usage: events import <checkout> [since] [paths]');
+      }
+      const since = sinceArg
+        ? new Date(sinceArg)
+        : new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      if (Number.isNaN(since.getTime())) {
+        throw new Error(`Not a date: ${sinceArg}`);
+      }
+      const paths = pathsArg
+        ? pathsArg.split(',').map((p) => p.trim()).filter(Boolean)
+        : defaultPaths(dir);
+      if (!paths || paths.length === 0) {
+        throw new Error(
+          `No default paths for ${dir}; pass them, e.g. env/main/,env/common/`
+        );
+      }
+      const deploys = readDeploys(dir, { since, paths });
+      const added = await database.upsertImportedEvents(
+        deploys.map(({ source, time, label, url }) => ({
+          source,
+          time,
+          label,
+          url,
+        }))
+      );
+      console.log(
+        `${deploys.length} deploys since ${since.toISOString()} touching ${paths.join(', ')}: ${added} new`
+      );
+    } else if (action === 'sections') {
+      const id = Number(rest[0]);
+      if (!(await database.setDashboardEventSections(id, parseSections(rest[1] ?? '')))) {
+        throw new Error(`No event ${rest[0]}`);
+      }
+      console.log(`Event ${id} now starts: ${rest[1] || 'no section'}`);
+    } else if (action === 'add') {
       const [when, label, sections = ''] = rest;
       const time = new Date(when ?? '');
       if (!label || Number.isNaN(time.getTime())) {
@@ -423,16 +478,11 @@ async function manageEvents(args: string[]): Promise<void> {
           'Usage: events add <time, e.g. 2026-12-01T10:00Z> <label> [sections]'
         );
       }
-      const list = sections.split(',').map((s) => s.trim()).filter(Boolean);
-      const unknown = list.filter(
-        (s) => !(SECTIONS as readonly string[]).includes(s)
+      const id = await database.addDashboardEvent(
+        time,
+        label,
+        parseSections(sections)
       );
-      if (unknown.length > 0) {
-        throw new Error(
-          `Unknown section(s) ${unknown.join(', ')}; use ${SECTIONS.join(', ')}`
-        );
-      }
-      const id = await database.addDashboardEvent(time, label, list);
       console.log(`Added event ${id} at ${time.toISOString()}`);
     } else if (action === 'remove') {
       const id = Number(rest[0]);
@@ -453,7 +503,7 @@ async function manageEvents(args: string[]): Promise<void> {
         await prisma.$disconnect();
       }
     } else {
-      throw new Error('Usage: events [list|add|remove]');
+      throw new Error('Usage: events [list|add|sections|import|remove]');
     }
   } finally {
     await database.disconnect();
@@ -506,6 +556,12 @@ Commands:
                                  e.g. events add 2026-12-02T10:00Z "anvil exit codes
                                  fixed" suspect; sections: queue,outcomes,suspect,
                                  stuck,trends start there by default
+  events sections <id> [sections]  Set (or clear) the sections an event starts
+  events import <checkout> [since] [paths]
+                                 Add the deploys from a playbook clone's history
+                                 (merged = deployed), default the last 90 days and,
+                                 for usegalaxy-playbook and infrastructure-playbook,
+                                 the paths that reach Main
   events remove <id>
   dashboard                      Serve the diagnostic dashboard (read-only) on
                                  DASHBOARD_HOST:DASHBOARD_PORT (default 127.0.0.1:8090)

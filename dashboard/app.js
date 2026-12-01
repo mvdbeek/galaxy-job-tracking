@@ -19,6 +19,7 @@ const PALETTE = [
 ];
 const RANGE_KEY = 'gjt-dashboard-range';
 const TREND_KEY = 'gjt-dashboard-trend-days';
+const EVENTS_KEY = 'gjt-dashboard-event-lines';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STATE_COLORS = {
   ok: '#2a9d6f',
@@ -87,33 +88,54 @@ async function getJson(path) {
 
 // Dashed vertical lines at the dashboard events, on charts given the raw
 // times of their labels (options.plugins.eventLines.times).
+const LABEL_CHARS = 40;
+
+// Which events the charts mark: all, only those added by hand, or none.
+function shownEvents() {
+  const mode = $('event-lines').value;
+  if (mode === 'none') return [];
+  return mode === 'manual'
+    ? state.events.filter((e) => !e.source)
+    : state.events;
+}
+
 const eventLines = {
   id: 'eventLines',
   afterDatasetsDraw(chart, _args, opts) {
     const times = opts && opts.times;
-    if (!times || times.length < 2 || state.events.length === 0) return;
+    const events = shownEvents();
+    if (!times || times.length < 2 || events.length === 0) return;
     const { ctx, chartArea, scales } = chart;
     const px = (i) => scales.x.getPixelForValue(i);
     ctx.save();
-    ctx.strokeStyle = css('--warn');
-    ctx.fillStyle = css('--warn');
     ctx.setLineDash([4, 4]);
     ctx.font = '11px system-ui, sans-serif';
-    for (const event of state.events) {
+    let row = 0;
+    for (const event of events) {
       const t = event.time;
       if (t < times[0] || t > times[times.length - 1]) continue;
       let i = 0;
       while (i < times.length - 2 && times[i + 1] <= t) i++;
       const frac = (t - times[i]) / (times[i + 1] - times[i] || 1);
       const x = px(i) + Math.min(Math.max(frac, 0), 1) * (px(i + 1) - px(i));
+      // Deploys imported from git are drawn lighter than events added by
+      // hand; labels are staggered over four rows so neighbours overlap less.
+      const color = event.source ? css('--muted') : css('--warn');
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.globalAlpha = event.source ? 0.6 : 1;
       ctx.beginPath();
       ctx.moveTo(x, chartArea.top);
       ctx.lineTo(x, chartArea.bottom);
       ctx.stroke();
+      const label =
+        event.label.length > LABEL_CHARS
+          ? `${event.label.slice(0, LABEL_CHARS - 1)}…`
+          : event.label;
       ctx.fillText(
-        event.label,
-        Math.min(x + 3, chartArea.right - 60),
-        chartArea.top + 10
+        label,
+        Math.min(x + 3, chartArea.right - 80),
+        chartArea.top + 10 + 12 * (row++ % 4)
       );
     }
     ctx.restore();
@@ -132,10 +154,24 @@ function fillCutoffs() {
     const select = $(`cutoff-${section}`);
     const picked = state.pickedCutoff.has(section) ? select.value : null;
     select.replaceChildren(new Option('Range start', ''));
-    for (const event of state.events) {
-      select.appendChild(
-        new Option(`${fmtTime(event.time)} ${event.label}`, String(event.time))
-      );
+    // Events added by hand first, then deploys imported from git.
+    const groups = [
+      ['Added', state.events.filter((e) => !e.source)],
+      ['Deploys', state.events.filter((e) => e.source)],
+    ];
+    for (const [title, events] of groups) {
+      if (events.length === 0) continue;
+      const group = document.createElement('optgroup');
+      group.label = title;
+      for (const event of [...events].reverse()) {
+        group.appendChild(
+          new Option(
+            `${fmtTime(event.time)} ${event.label}`,
+            String(event.time)
+          )
+        );
+      }
+      select.appendChild(group);
     }
     // Default: the latest event tagged for this section.
     const tagged = state.events.filter((e) => e.sections.includes(section));
@@ -639,6 +675,21 @@ function init() {
     loadAll();
   });
   $('refresh').addEventListener('click', loadAll);
+  try {
+    const saved = localStorage.getItem(EVENTS_KEY);
+    if (saved && [...$('event-lines').options].some((o) => o.value === saved))
+      $('event-lines').value = saved;
+  } catch (_) {
+    // storage unavailable; keep the default
+  }
+  $('event-lines').addEventListener('change', () => {
+    try {
+      localStorage.setItem(EVENTS_KEY, $('event-lines').value);
+    } catch (_) {
+      // ignore
+    }
+    for (const chart of Object.values(state.charts)) chart.update('none');
+  });
   try {
     const saved = localStorage.getItem(TREND_KEY);
     if (saved && [...$('trend-days').options].some((o) => o.value === saved))

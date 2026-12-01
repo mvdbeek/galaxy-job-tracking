@@ -192,6 +192,10 @@ model DashboardEvent {
   // Comma-separated dashboard sections (queue, outcomes, suspect, stuck,
   // trends) that start at this event by default; null marks it only.
   sections  String?
+  // For events imported from a playbook's git history: repository@commit,
+  // so importing again updates instead of duplicating, and the commit's URL.
+  source    String?  @unique
+  url       String?
   createdAt DateTime @default(now()) @map("created_at")
 
   @@map("dashboard_events")

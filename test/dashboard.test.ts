@@ -350,6 +350,8 @@ describe('dashboard server', () => {
           time: fix.getTime(),
           label: 'anvil exit codes fixed',
           sections: ['suspect', 'stuck'],
+          source: null,
+          url: null,
         },
       ]);
       const from = `&from=${fix.getTime()}`;

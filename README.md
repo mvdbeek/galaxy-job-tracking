@@ -281,7 +281,27 @@ node dist/index.js events list
 node dist/index.js events remove 3
 ```
 
-The optional third argument names the sections (`queue`, `outcomes`,
+Deploys can be read from the playbooks' git history instead. Changes are
+merged when they are deployed, so the time a commit reached the main branch is
+taken as the deploy time:
+
+```bash
+git -C ~/src/usegalaxy-playbook pull
+node dist/index.js events import ~/src/usegalaxy-playbook 2026-11-07
+node dist/index.js events import ~/src/infrastructure-playbook 2026-11-07
+node dist/index.js events sections <id> queue,trends   # id from events list
+```
+
+`import` reads the clone with `git log --first-parent` (no GitHub requests),
+labels PR merges with their title, and keeps the commits that touch the given
+paths, by default the ones that reach Main for usegalaxy-playbook
+(`env/main/`, `env/common/`) and infrastructure-playbook (Pulsar, Galaxy
+server and load balancer vars, the usegalaxy nginx templates). Importing
+again updates the events instead of duplicating them. Imported deploys are
+drawn lighter than events added by hand, and the header's **Events on
+charts** picker hides them.
+
+The optional third argument of `add` (and the second of `sections`) names the sections (`queue`, `outcomes`,
 `suspect`, `stuck`, `trends`, comma-separated) that start at the event by
 default, so the suspect section above only counts jobs that finished after
 the fix. A cutoff applies to what a section counts: jobs that finished, or
