@@ -7,6 +7,7 @@ import { QUEUE_CURSOR } from './services/queue-snapshot';
 import { jobFetcher } from './services/job-fetcher';
 import { PrismaClient } from '@prisma/client';
 import { createDashboardServer } from './dashboard/server';
+import { SECTIONS, listDashboardEvents } from './dashboard/queries';
 import { config, validateConfig, validateDashboardConfig } from './config';
 
 async function main(): Promise<void> {
@@ -14,7 +15,7 @@ async function main(): Promise<void> {
   const command = args[0];
 
   try {
-    if (command === 'dashboard') {
+    if (command === 'dashboard' || command === 'events') {
       validateDashboardConfig();
     } else {
       validateConfig();
@@ -85,6 +86,10 @@ async function main(): Promise<void> {
 
       case 'dashboard':
         serveDashboard();
+        break;
+
+      case 'events':
+        await manageEvents(args.slice(1));
         break;
 
       case 'refetch-errors': {
@@ -405,6 +410,56 @@ async function refetchErrors(runner: string, since?: string): Promise<void> {
   await database.disconnect();
 }
 
+// events [list] | events add <time> <label> [sections] | events remove <id>
+async function manageEvents(args: string[]): Promise<void> {
+  const [action = 'list', ...rest] = args;
+  await database.connect();
+  try {
+    if (action === 'add') {
+      const [when, label, sections = ''] = rest;
+      const time = new Date(when ?? '');
+      if (!label || Number.isNaN(time.getTime())) {
+        throw new Error(
+          'Usage: events add <time, e.g. 2026-12-01T10:00Z> <label> [sections]'
+        );
+      }
+      const list = sections.split(',').map((s) => s.trim()).filter(Boolean);
+      const unknown = list.filter(
+        (s) => !(SECTIONS as readonly string[]).includes(s)
+      );
+      if (unknown.length > 0) {
+        throw new Error(
+          `Unknown section(s) ${unknown.join(', ')}; use ${SECTIONS.join(', ')}`
+        );
+      }
+      const id = await database.addDashboardEvent(time, label, list);
+      console.log(`Added event ${id} at ${time.toISOString()}`);
+    } else if (action === 'remove') {
+      const id = Number(rest[0]);
+      if (!(await database.removeDashboardEvent(id))) {
+        throw new Error(`No event ${rest[0]}`);
+      }
+      console.log(`Removed event ${id}`);
+    } else if (action === 'list') {
+      const prisma = new PrismaClient();
+      try {
+        for (const event of await listDashboardEvents(prisma)) {
+          const sections = event.sections.join(',') || '-';
+          console.log(
+            `${String(event.id).padStart(4)}  ${new Date(event.time).toISOString()}  ${sections.padEnd(20)}  ${event.label}`
+          );
+        }
+      } finally {
+        await prisma.$disconnect();
+      }
+    } else {
+      throw new Error('Usage: events [list|add|remove]');
+    }
+  } finally {
+    await database.disconnect();
+  }
+}
+
 // Serves the diagnostic dashboard until stopped. Only reads the database.
 function serveDashboard(): void {
   const prisma = new PrismaClient();
@@ -446,6 +501,12 @@ Commands:
   refetch-errors <runner> [since]  Fetch details again for failed jobs on <runner>
                                  stored without tool_stderr (default: last 30 days);
                                  3 Galaxy requests per job
+  events [list]                  Dashboard events (marked on charts, section cutoffs)
+  events add <time> <label> [sections]
+                                 e.g. events add 2026-12-02T10:00Z "anvil exit codes
+                                 fixed" suspect; sections: queue,outcomes,suspect,
+                                 stuck,trends start there by default
+  events remove <id>
   dashboard                      Serve the diagnostic dashboard (read-only) on
                                  DASHBOARD_HOST:DASHBOARD_PORT (default 127.0.0.1:8090)
 

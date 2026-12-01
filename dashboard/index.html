@@ -41,6 +41,12 @@
     <main>
       <section id="queue">
         <h2>Queue health per runner</h2>
+        <div class="controls inline">
+          <label
+            >From
+            <select id="cutoff-queue" class="cutoff"></select
+          ></label>
+        </div>
         <p class="muted">
           From the hourly snapshots of unfinished jobs. A runner that keeps a
           queue while running nothing, or whose oldest queued job keeps ageing,
@@ -69,6 +75,12 @@
 
       <section id="outcomes">
         <h2>Outcomes and top errors</h2>
+        <div class="controls inline">
+          <label
+            >From
+            <select id="cutoff-outcomes" class="cutoff"></select
+          ></label>
+        </div>
         <div class="grid">
           <figure>
             <figcaption>Error rate per runner (%)</figcaption>
@@ -90,6 +102,12 @@
 
       <section id="suspect">
         <h2>Suspect successes</h2>
+        <div class="controls inline">
+          <label
+            >From
+            <select id="cutoff-suspect" class="cutoff"></select
+          ></label>
+        </div>
         <p class="muted">
           Jobs Galaxy recorded as ok without an exit code, which on Main only
           happens when a job's container broke and Pulsar found no return code
@@ -112,6 +130,10 @@
         <h2>Stuck and orphaned jobs</h2>
         <p class="muted" id="stuck-note"></p>
         <div class="controls inline">
+          <label
+            >From
+            <select id="cutoff-stuck" class="cutoff"></select
+          ></label>
           <label
             >Queued over
             <input id="queued-hours" type="number" min="0" value="6" /> h</label
@@ -147,6 +169,10 @@
               <option value="3650">All</option>
             </select>
           </label>
+          <label
+            >From
+            <select id="cutoff-trends" class="cutoff"></select
+          ></label>
           <label
             >Runner
             <select id="trend-runner">

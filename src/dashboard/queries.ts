@@ -249,6 +249,36 @@ export interface StuckGroup {
   unsubmitted: number;
 }
 
+export const SECTIONS = [
+  'queue',
+  'outcomes',
+  'suspect',
+  'stuck',
+  'trends',
+] as const;
+
+export interface DashboardEvent {
+  id: number;
+  time: number;
+  label: string;
+  // Sections that start at this event by default.
+  sections: string[];
+}
+
+export async function listDashboardEvents(
+  prisma: PrismaClient
+): Promise<DashboardEvent[]> {
+  const events = await prisma.dashboardEvent.findMany({
+    orderBy: { time: 'asc' },
+  });
+  return events.map((event) => ({
+    id: event.id,
+    time: event.time.getTime(),
+    label: event.label,
+    sections: event.sections ? event.sections.split(',') : [],
+  }));
+}
+
 export interface StuckJobs {
   takenAt: number | null;
   groups: StuckGroup[];
@@ -260,7 +290,10 @@ export interface StuckJobs {
 // waiting on inputs that will never arrive.
 export async function stuckJobs(
   prisma: PrismaClient,
-  thresholds: { queuedHours: number; runningHours: number; newHours: number }
+  thresholds: { queuedHours: number; runningHours: number; newHours: number },
+  // Groups whose oldest job entered its state before this are left out,
+  // e.g. orphans from before a fix.
+  from = 0
 ): Promise<StuckJobs> {
   const latest = await prisma.$queryRaw<Raw[]>`
     SELECT MAX(taken_at) AS taken_at FROM queue_snapshots`;
@@ -276,7 +309,7 @@ export async function stuckJobs(
       jobs, stale_jobs, histories, oldest_update_time, oldest_job_id,
       COALESCE(unsubmitted_jobs, 0) AS unsubmitted
     FROM queue_snapshots
-    WHERE taken_at = ${takenAt} AND (
+    WHERE taken_at = ${takenAt} AND oldest_update_time >= ${from} AND (
       (state = 'queued' AND oldest_update_time < ${queued}) OR
       (state = 'running' AND oldest_update_time < ${running}) OR
       (${thresholds.newHours} > 0 AND state = 'new'

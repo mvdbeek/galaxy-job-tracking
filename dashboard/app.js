@@ -30,7 +30,15 @@ const STATE_COLORS = {
 };
 const TOP_ERROR_TYPES = 8;
 
-const state = { galaxyUrl: '', charts: {}, colors: new Map() };
+const state = {
+  galaxyUrl: '',
+  charts: {},
+  colors: new Map(),
+  events: [],
+  // Sections whose cutoff the viewer picked, so a refresh keeps it.
+  pickedCutoff: new Set(),
+};
+const SECTIONS = ['queue', 'outcomes', 'suspect', 'stuck', 'trends'];
 
 function $(id) {
   return document.getElementById(id);
@@ -77,6 +85,69 @@ async function getJson(path) {
 
 // ---- charts -------------------------------------------------------------
 
+// Dashed vertical lines at the dashboard events, on charts given the raw
+// times of their labels (options.plugins.eventLines.times).
+const eventLines = {
+  id: 'eventLines',
+  afterDatasetsDraw(chart, _args, opts) {
+    const times = opts && opts.times;
+    if (!times || times.length < 2 || state.events.length === 0) return;
+    const { ctx, chartArea, scales } = chart;
+    const px = (i) => scales.x.getPixelForValue(i);
+    ctx.save();
+    ctx.strokeStyle = css('--warn');
+    ctx.fillStyle = css('--warn');
+    ctx.setLineDash([4, 4]);
+    ctx.font = '11px system-ui, sans-serif';
+    for (const event of state.events) {
+      const t = event.time;
+      if (t < times[0] || t > times[times.length - 1]) continue;
+      let i = 0;
+      while (i < times.length - 2 && times[i + 1] <= t) i++;
+      const frac = (t - times[i]) / (times[i + 1] - times[i] || 1);
+      const x = px(i) + Math.min(Math.max(frac, 0), 1) * (px(i + 1) - px(i));
+      ctx.beginPath();
+      ctx.moveTo(x, chartArea.top);
+      ctx.lineTo(x, chartArea.bottom);
+      ctx.stroke();
+      ctx.fillText(
+        event.label,
+        Math.min(x + 3, chartArea.right - 60),
+        chartArea.top + 10
+      );
+    }
+    ctx.restore();
+  },
+};
+Chart.register(eventLines);
+
+// The cutoff picked for a section (ms), as a query parameter.
+function fromParam(section) {
+  const value = $(`cutoff-${section}`).value;
+  return value ? `&from=${value}` : '';
+}
+
+function fillCutoffs() {
+  for (const section of SECTIONS) {
+    const select = $(`cutoff-${section}`);
+    const picked = state.pickedCutoff.has(section) ? select.value : null;
+    select.replaceChildren(new Option('Range start', ''));
+    for (const event of state.events) {
+      select.appendChild(
+        new Option(`${fmtTime(event.time)} ${event.label}`, String(event.time))
+      );
+    }
+    // Default: the latest event tagged for this section.
+    const tagged = state.events.filter((e) => e.sections.includes(section));
+    const fallback = tagged.length
+      ? String(tagged[tagged.length - 1].time)
+      : '';
+    const values = [...select.options].map((o) => o.value);
+    select.value =
+      picked !== null && values.includes(picked) ? picked : fallback;
+  }
+}
+
 function lineChart(id, labels, datasets, options = {}) {
   const grid = css('--grid');
   const text = css('--muted');
@@ -89,6 +160,7 @@ function lineChart(id, labels, datasets, options = {}) {
       maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
+        eventLines: { times: options.times },
         legend: { labels: { color: text, boxWidth: 12 } },
         tooltip: { filter: (item) => item.raw !== null },
       },
@@ -132,7 +204,7 @@ function seriesByRunner(rows, timeKey, valueFn, labelFn = fmtTime) {
     const color = colorFor(runner);
     return { label: runner, data, borderColor: color, backgroundColor: color };
   });
-  return { labels: times.map(labelFn), datasets };
+  return { labels: times.map(labelFn), times, datasets };
 }
 
 // ---- tables -------------------------------------------------------------
@@ -184,35 +256,44 @@ function renderTable(id, columns, rows, emptyText) {
 // ---- sections -----------------------------------------------------------
 
 async function loadQueue(hours) {
-  const data = await getJson(`/api/queue?hours=${hours}`);
+  const data = await getJson(`/api/queue?hours=${hours}${fromParam('queue')}`);
   const q = seriesByRunner(data.points, 'takenAt', (r) => r.queued);
-  lineChart('queue-queued', q.labels, q.datasets);
+  lineChart('queue-queued', q.labels, q.datasets, { times: q.times });
   const r = seriesByRunner(data.points, 'takenAt', (p) => p.running);
-  lineChart('queue-running', r.labels, r.datasets);
+  lineChart('queue-running', r.labels, r.datasets, { times: r.times });
   const a = seriesByRunner(data.points, 'takenAt', (p) => p.oldestQueuedHours);
-  lineChart('queue-age', a.labels, a.datasets);
+  lineChart('queue-age', a.labels, a.datasets, { times: a.times });
   const u = seriesByRunner(data.points, 'takenAt', (p) => p.unsubmitted);
-  lineChart('queue-unsubmitted', u.labels, u.datasets, { suggestedMax: 5 });
+  lineChart('queue-unsubmitted', u.labels, u.datasets, {
+    suggestedMax: 5,
+    times: u.times,
+  });
 }
 
 async function loadOutcomes(hours) {
   const bucket = hours > 168 ? 360 : hours > 48 ? 180 : 60;
   const rows = await getJson(
-    `/api/outcomes?hours=${hours}&bucketMinutes=${bucket}`
+    `/api/outcomes?hours=${hours}&bucketMinutes=${bucket}${fromParam('outcomes')}`
   );
   const rate = seriesByRunner(rows, 'bucket', (r) => {
     const total = r.ok + r.error;
     return total >= 5 ? (100 * r.error) / total : null;
   });
-  lineChart('outcome-rate', rate.labels, rate.datasets, { suggestedMax: 20 });
+  lineChart('outcome-rate', rate.labels, rate.datasets, {
+    suggestedMax: 20,
+    times: rate.times,
+  });
   const errors = seriesByRunner(rows, 'bucket', (r) => r.error);
   errors.datasets.forEach((d) => (d.data = d.data.map((v) => v ?? 0)));
   lineChart('outcome-errors', errors.labels, errors.datasets, {
     type: 'bar',
     stacked: true,
+    times: errors.times,
   });
 
-  const top = await getJson(`/api/errors?hours=${hours}&limit=40`);
+  const top = await getJson(
+    `/api/errors?hours=${hours}&limit=40${fromParam('outcomes')}`
+  );
   renderTable(
     'errors-table',
     [
@@ -231,7 +312,7 @@ async function loadOutcomes(hours) {
 
 async function loadSuspect(hours) {
   const data = await getJson(
-    `/api/suspect?hours=${Math.max(hours, 168)}&limit=40`
+    `/api/suspect?hours=${Math.max(hours, 168)}&limit=40${fromParam('suspect')}`
   );
   const daily = seriesByRunner(
     data.daily,
@@ -241,6 +322,7 @@ async function loadSuspect(hours) {
   );
   lineChart('suspect-daily', daily.labels, daily.datasets, {
     suggestedMax: 10,
+    times: daily.times,
   });
   renderTable(
     'suspect-tools',
@@ -274,7 +356,7 @@ async function loadStuck() {
   const r = $('running-hours').value || 0;
   const n = $('new-hours').value || 0;
   const data = await getJson(
-    `/api/stuck?queuedHours=${q}&runningHours=${r}&newHours=${n}`
+    `/api/stuck?queuedHours=${q}&runningHours=${r}&newHours=${n}${fromParam('stuck')}`
   );
   $('stuck-note').textContent = data.takenAt
     ? `From the snapshot at ${fmtTime(data.takenAt)} UTC. Only the oldest job of each group is listed; ` +
@@ -335,7 +417,9 @@ function pct(part, total) {
 
 async function loadTrends() {
   const daysBack = $('trend-days').value;
-  const data = await getJson(`/api/daily?days=${daysBack}`);
+  const data = await getJson(
+    `/api/daily?days=${daysBack}${fromParam('trends')}`
+  );
   const select = $('trend-runner');
   const runners = [...new Set(data.states.map((r) => r.runner))].sort();
   const chosen = select.value;
@@ -365,14 +449,14 @@ async function loadTrends() {
       ...finishedOrder,
       ...extra,
     ]),
-    { type: 'bar', stacked: true }
+    { type: 'bar', stacked: true, times: days }
   );
 
   lineChart(
     'trend-volume',
     labels,
     stackByKey(only(data.states), days, 'runner', 'jobs', colorFor),
-    { type: 'bar', stacked: true }
+    { type: 'bar', stacked: true, times: days }
   );
 
   // Error rate per runner and day, where the runner finished at least 10 jobs.
@@ -406,7 +490,7 @@ async function loadTrends() {
         rateIndex.has(l) ? d.data[rateIndex.get(l)] : null
       ),
     })),
-    { suggestedMax: 20 }
+    { suggestedMax: 20, times: days }
   );
 
   // Error types: the most common over the period, the rest as "other".
@@ -432,7 +516,7 @@ async function loadTrends() {
     'trend-errortypes',
     labels,
     stackByKey(folded, days, 'errorType', 'jobs', typeColor, typeOrder),
-    { type: 'bar', stacked: true }
+    { type: 'bar', stacked: true, times: days }
   );
 
   // Unfinished: per state, summed over runners (or the chosen one); state
@@ -456,7 +540,7 @@ async function loadTrends() {
   unfinished.forEach((d) => {
     d.data = d.data.map((v, i) => (days[i] < firstSnapshot ? null : v));
   });
-  lineChart('trend-unfinished', labels, unfinished);
+  lineChart('trend-unfinished', labels, unfinished, { times: days });
 
   // Per runner table, with the last 7 days against the 7 before.
   const now = Math.max(...days, 0);
@@ -520,6 +604,10 @@ async function loadAll() {
   try {
     const meta = await getJson('/api/meta');
     state.galaxyUrl = meta.galaxyUrl.replace(/\/$/, '');
+    // Without events (e.g. before the migration), sections start at the
+    // range start.
+    state.events = await getJson('/api/events').catch(() => []);
+    fillCutoffs();
     await Promise.all([
       loadQueue(hours),
       loadOutcomes(hours),
@@ -569,6 +657,19 @@ function init() {
     reloadTrends();
   });
   $('trend-runner').addEventListener('change', reloadTrends);
+  const loaders = {
+    queue: () => loadQueue(Number($('range').value)),
+    outcomes: () => loadOutcomes(Number($('range').value)),
+    suspect: () => loadSuspect(Number($('range').value)),
+    stuck: loadStuck,
+    trends: loadTrends,
+  };
+  for (const section of SECTIONS) {
+    $(`cutoff-${section}`).addEventListener('change', () => {
+      state.pickedCutoff.add(section);
+      loaders[section]().catch((e) => ($('status').textContent = e.message));
+    });
+  }
   for (const id of ['queued-hours', 'running-hours', 'new-hours']) {
     $(id).addEventListener('change', () =>
       loadStuck().catch((e) => ($('status').textContent = e.message))

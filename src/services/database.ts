@@ -29,6 +29,14 @@ export interface QueueGroup {
   oldestUnsubmittedTime: Date | null;
 }
 
+export interface DashboardEventRecord {
+  id: number;
+  time: Date;
+  label: string;
+  // Sections that start at this event by default.
+  sections: string[];
+}
+
 export class DatabaseService {
   private prisma: PrismaClient;
 
@@ -550,6 +558,29 @@ export class DatabaseService {
 
   // The groups and the cursor together, so a snapshot is stored whole or
   // not at all and its time is known even when no job was unfinished.
+  // Listed by listDashboardEvents in dashboard/queries.ts.
+  async addDashboardEvent(
+    time: Date,
+    label: string,
+    sections: string[]
+  ): Promise<number> {
+    const event = await this.prisma.dashboardEvent.create({
+      data: {
+        time,
+        label,
+        sections: sections.length > 0 ? sections.join(',') : null,
+      },
+    });
+    return event.id;
+  }
+
+  async removeDashboardEvent(id: number): Promise<boolean> {
+    const { count } = await this.prisma.dashboardEvent.deleteMany({
+      where: { id },
+    });
+    return count > 0;
+  }
+
   async storeQueueSnapshot(
     takenAt: Date,
     groups: QueueGroup[],

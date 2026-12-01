@@ -336,6 +336,68 @@ describe('dashboard server', () => {
     assert.ok(recent.body.states.every((r) => r.day === day('2026-12-01')));
   });
 
+  it('cuts sections off at an event, and lists the events', async () => {
+    const fix = new Date('2026-12-01T08:00:00Z');
+    const id = await database.addDashboardEvent(fix, 'anvil exit codes fixed', [
+      'suspect',
+      'stuck',
+    ]);
+    try {
+      const { body: events } = await get('/api/events');
+      assert.deepEqual(events, [
+        {
+          id,
+          time: fix.getTime(),
+          label: 'anvil exit codes fixed',
+          sections: ['suspect', 'stuck'],
+        },
+      ]);
+      const from = `&from=${fix.getTime()}`;
+
+      // The anvil jobs finished at 07:10 and 07:20, before the fix.
+      const suspect = (await get(`/api/suspect?hours=24${from}`)) as {
+        body: { daily: Array<{ runner: string }>; byTool: unknown[] };
+      };
+      assert.deepEqual(suspect.body.daily, []);
+      assert.deepEqual(suspect.body.byTool, []);
+
+      const outcomes = (await get(`/api/outcomes?hours=24${from}`)) as {
+        body: Array<{ bucket: number }>;
+      };
+      assert.ok(outcomes.body.length > 0);
+      assert.ok(outcomes.body.every((r) => r.bucket >= fix.getTime()));
+
+      // A cutoff just after the 08:00 snapshot leaves only the 09:00 one.
+      const queue = (await get(
+        `/api/queue?hours=24&from=${fix.getTime() + 1}`
+      )) as {
+        body: { points: Array<{ takenAt: number }> };
+      };
+      assert.deepEqual(
+        [...new Set(queue.body.points.map((p) => p.takenAt))],
+        [Date.parse('2026-12-01T09:00:00Z')]
+      );
+
+      // Both stuck groups entered their state before the fix.
+      const stuck = (await get(
+        `/api/stuck?queuedHours=6&runningHours=48${from}`
+      )) as {
+        body: { groups: unknown[] };
+      };
+      assert.deepEqual(stuck.body.groups, []);
+
+      // A cutoff before the range start changes nothing.
+      const early = (await get('/api/daily?days=1&from=0')) as {
+        body: { states: Array<{ day: number }> };
+      };
+      assert.ok(early.body.states.length > 0);
+    } finally {
+      assert.equal(await database.removeDashboardEvent(id), true);
+    }
+    assert.equal(await database.removeDashboardEvent(id), false);
+    assert.deepEqual((await get('/api/events')).body, []);
+  });
+
   it('lists groups over the stuck thresholds from the latest snapshot', async () => {
     const { body } = (await get(
       '/api/stuck?queuedHours=6&runningHours=48'

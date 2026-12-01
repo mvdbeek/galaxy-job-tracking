@@ -269,9 +269,28 @@ with the same environment file:
   the last 7 days against the 7 before. Galaxy does not expose the
   destination id, so the runner stands in for the destination.
 
+### Events and cutoffs
+
+Mark events such as a deployed fix with `events`; they are drawn as dashed
+lines on every chart, and each section has a **From** picker to start at one
+instead of at the range start:
+
+```bash
+node dist/index.js events add 2026-12-02T10:00Z "anvil exit codes fixed" suspect
+node dist/index.js events list
+node dist/index.js events remove 3
+```
+
+The optional third argument names the sections (`queue`, `outcomes`,
+`suspect`, `stuck`, `trends`, comma-separated) that start at the event by
+default, so the suspect section above only counts jobs that finished after
+the fix. A cutoff applies to what a section counts: jobs that finished, or
+snapshots taken, after it; in the stuck section, groups whose oldest job
+entered its state after it.
+
 The server is plain `node:http` with a JSON API under `/api/` (`queue`,
-`outcomes`, `errors`, `suspect`, `stuck`, `daily`, with `hours`, `days` and
-the thresholds as query parameters); the client in `dashboard/` draws the charts with Chart.js,
+`outcomes`, `errors`, `suspect`, `stuck`, `daily`, `events`, with `hours`,
+`days`, `from` (a cutoff in ms) and the thresholds as query parameters); the client in `dashboard/` draws the charts with Chart.js,
 served from `node_modules`. The page refreshes every five minutes.
 
 It listens on `DASHBOARD_HOST:DASHBOARD_PORT`, `127.0.0.1:8090` by default.
