@@ -233,15 +233,19 @@ node dist/index.js classify-errors 30 --dry-run   # what would be sent
 node dist/index.js classify-errors 30             # ask, and store the verdicts
 ```
 
-`classify-errors [limit] [since]` sends the `limit` most frequent signatures
-the rules leave unknown, 15 per request, each with a redacted excerpt of its
-latest failure (no email addresses, home directory names or long ids) and the
-tool's outcomes by runner and version, and stores one verdict per signature
-with a confidence and a short reason. A signature is never sent twice. It
-uses `CLASSIFY_MODEL` (default `claude-opus-5-5`) at low effort with structured
-output, a cached system prompt and the server-side fallback for refused
-requests, and needs `ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY_FILE`. It prints
-the tokens used. It sends stderr excerpts of users' jobs to the Anthropic API.
+`classify-errors [limit] [since]` runs `claude -p` (Claude Code's print mode,
+with its login) on the `limit` most frequent signatures the rules leave
+unknown, 15 per run. Each signature goes with a redacted excerpt of its latest
+failure (no email addresses, home directory names or long ids) and the tool's
+outcomes by runner and version, and one verdict is stored per signature with a
+confidence and a short reason. A signature is never sent twice.
+
+Each run uses structured output (`--json-schema`), low effort, no tools, MCP
+servers or customizations (`--tools "" --strict-mcp-config --safe-mode`), and
+no saved session, from an empty working directory. `CLASSIFY_MODEL` picks the
+model (default: Claude Code's), `CLASSIFY_MAX_BUDGET_USD` caps each run, and
+`CLAUDE_BIN` points at another `claude`. It prints the tokens and the cost
+Claude Code reports. It sends stderr excerpts of users' jobs to Claude.
 
 ### On the dashboard
 

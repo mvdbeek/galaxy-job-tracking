@@ -553,7 +553,8 @@ async function classifyErrors(args: string[]): Promise<void> {
   if (!Number.isInteger(limit) || limit < 1 || Number.isNaN(since.getTime())) {
     throw new Error('Usage: classify-errors [limit] [since] [--dry-run]');
   }
-  const model = process.env.CLASSIFY_MODEL || 'claude-opus-5-5';
+  // Claude Code's default model unless CLASSIFY_MODEL names one.
+  const model = process.env.CLASSIFY_MODEL || undefined;
   const batchSize = parseInt(process.env.CLASSIFY_BATCH_SIZE || '15', 10);
   const prisma = new PrismaClient();
   try {
@@ -568,22 +569,22 @@ async function classifyErrors(args: string[]): Promise<void> {
       }
       const chars = JSON.stringify(clusters).length;
       console.log(
-        `Would send ${Math.ceil(clusters.length / batchSize)} requests to ${model}, about ${Math.round(chars / 4 / 1000)}k input tokens`
+        `Would run claude -p ${Math.ceil(clusters.length / batchSize)} times${model ? ` with ${model}` : ''}, about ${Math.round(chars / 4 / 1000)}k input tokens`
       );
       return;
     }
     const result = await classifyClusters(clusters, { model, batchSize });
-    await storeVerdicts(prisma, clusters, result.verdicts, model);
+    await storeVerdicts(prisma, clusters, result.verdicts, model ?? 'claude -p');
     const counts: Record<string, number> = {};
     for (const v of result.verdicts) {
       counts[v.cause] = (counts[v.cause] ?? 0) + 1;
     }
     console.log(
-      `${result.verdicts.length} verdicts from ${result.requests} requests (${result.refusals} refused): ` +
+      `${result.verdicts.length} verdicts from ${result.requests} claude -p runs (${result.failures} failed): ` +
         Object.entries(counts).map(([c, n]) => `${c} ${n}`).join(', ')
     );
     console.log(
-      `Tokens: ${result.inputTokens} input (+${result.cachedInputTokens} from cache), ${result.outputTokens} output`
+      `Tokens: ${result.inputTokens} input (+${result.cachedInputTokens} from cache), ${result.outputTokens} output; $${result.costUsd.toFixed(2)} as Claude Code reports it`
     );
   } finally {
     await prisma.$disconnect();
@@ -649,10 +650,10 @@ Commands:
   classify-errors [limit] [since] [--dry-run]
                                  Ask Claude about the [limit] (30) most frequent
                                  signatures the rules leave unknown since [since]
-                                 (30 days); each is asked once. Sends redacted
-                                 stderr excerpts to the Anthropic API
-                                 (ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_FILE;
-                                 CLASSIFY_MODEL, default claude-opus-5-5)
+                                 (30 days) through claude -p; each is asked once.
+                                 Sends redacted stderr excerpts to Claude.
+                                 CLASSIFY_MODEL (default: Claude Code's),
+                                 CLASSIFY_MAX_BUDGET_USD, CLAUDE_BIN
   dashboard                      Serve the diagnostic dashboard (read-only) on
                                  DASHBOARD_HOST:DASHBOARD_PORT (default 127.0.0.1:8090)
 
