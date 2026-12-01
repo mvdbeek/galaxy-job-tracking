@@ -70,7 +70,20 @@ export const config = {
     // Unfinished jobs last updated before this are not looked for.
     lookbackDays: parseInt(process.env.QUEUE_LOOKBACK_DAYS || '365', 10),
   },
+  dashboard: {
+    // Loopback by default: the dashboard has no login. Put it behind
+    // Tailscale (tailscale serve) or a proxy to reach it from elsewhere.
+    host: process.env.DASHBOARD_HOST || '127.0.0.1',
+    port: parseInt(process.env.DASHBOARD_PORT || '8090', 10),
+  },
 };
+
+// The dashboard only reads the database, so it needs no Galaxy key.
+export function validateDashboardConfig(): void {
+  if (!config.database.url) {
+    throw new Error('Missing required configuration: DATABASE_URL');
+  }
+}
 
 export function validateConfig(): void {
   const requiredFields = [
