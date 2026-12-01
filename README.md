@@ -249,7 +249,7 @@ time, and the cursor survives restarts.
 
 ## Diagnostic dashboard
 
-`node dist/index.js dashboard` serves a dashboard with four sections. It only
+`node dist/index.js dashboard` serves a dashboard with five sections. It only
 reads the database and needs no Galaxy key, so it can run next to the tracker
 with the same environment file:
 
@@ -263,10 +263,15 @@ with the same environment file:
   whose container broke), and empty outputs of ok jobs that were sized.
 - **Stuck and orphaned jobs**: groups in the latest snapshot queued or
   running for longer than adjustable thresholds, with the oldest job.
+- **Daily trends**, overall or for one runner: finished jobs per day by
+  state and by runner, the error rate and error types per day, the daily
+  peak of unfinished jobs from the snapshots, and a per-runner summary with
+  the last 7 days against the 7 before. Galaxy does not expose the
+  destination id, so the runner stands in for the destination.
 
 The server is plain `node:http` with a JSON API under `/api/` (`queue`,
-`outcomes`, `errors`, `suspect`, `stuck`, with `hours` and the thresholds as
-query parameters); the client in `dashboard/` draws the charts with Chart.js,
+`outcomes`, `errors`, `suspect`, `stuck`, `daily`, with `hours`, `days` and
+the thresholds as query parameters); the client in `dashboard/` draws the charts with Chart.js,
 served from `node_modules`. The page refreshes every five minutes.
 
 It listens on `DASHBOARD_HOST:DASHBOARD_PORT`, `127.0.0.1:8090` by default.

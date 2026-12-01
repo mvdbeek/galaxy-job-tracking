@@ -298,3 +298,83 @@ export async function stuckJobs(
     })),
   };
 }
+
+export interface DailyTrends {
+  // Finished jobs per UTC day, runner and final state (ok, error, deleted),
+  // by the day they finished. Runner stands in for the destination, which
+  // Galaxy 26.2 does not expose.
+  states: Array<{ day: number; runner: string; state: string; jobs: number }>;
+  // Failed jobs per day, runner and error type.
+  errorTypes: Array<{
+    day: number;
+    runner: string;
+    errorType: string;
+    jobs: number;
+  }>;
+  // Unfinished jobs per day, runner and state: the peak over the day's
+  // snapshots. Only as far back as the snapshots go.
+  unfinished: Array<{
+    day: number;
+    runner: string;
+    state: string;
+    peak: number;
+  }>;
+}
+
+export async function dailyTrends(
+  prisma: PrismaClient,
+  since: number
+): Promise<DailyTrends> {
+  const day = 24 * HOUR;
+  const states = await prisma.$queryRaw<Raw[]>`
+    SELECT (updated_time / ${day}) * ${day} AS day,
+      COALESCE(job_runner_name, ${NOT_DISPATCHED}) AS runner,
+      state, COUNT(*) AS jobs
+    FROM jobs
+    WHERE updated_time >= ${since}
+    GROUP BY day, runner, state
+    ORDER BY day, runner, state`;
+  const errorTypes = await prisma.$queryRaw<Raw[]>`
+    SELECT (j.updated_time / ${day}) * ${day} AS day,
+      COALESCE(j.job_runner_name, ${NOT_DISPATCHED}) AS runner,
+      COALESCE(e.error_type, '(no details)') AS error_type,
+      COUNT(*) AS jobs
+    FROM jobs j
+    LEFT JOIN job_errors e ON e.job_id = j.id
+    WHERE j.state = 'error' AND j.updated_time >= ${since}
+    GROUP BY day, runner, error_type
+    ORDER BY day, runner, error_type`;
+  // Sum over tools per snapshot first, then the peak over the day.
+  const unfinished = await prisma.$queryRaw<Raw[]>`
+    SELECT (taken_at / ${day}) * ${day} AS day, runner, state,
+      MAX(jobs) AS peak
+    FROM (
+      SELECT taken_at, COALESCE(runner, ${NOT_DISPATCHED}) AS runner, state,
+        SUM(jobs) AS jobs
+      FROM queue_snapshots
+      WHERE taken_at >= ${since}
+      GROUP BY taken_at, runner, state
+    )
+    GROUP BY day, runner, state
+    ORDER BY day, runner, state`;
+  return {
+    states: states.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      state: String(row.state),
+      jobs: num(row.jobs),
+    })),
+    errorTypes: errorTypes.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      errorType: String(row.error_type),
+      jobs: num(row.jobs),
+    })),
+    unfinished: unfinished.map((row) => ({
+      day: num(row.day),
+      runner: String(row.runner),
+      state: String(row.state),
+      peak: num(row.peak),
+    })),
+  };
+}

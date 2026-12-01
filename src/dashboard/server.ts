@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import {
+  dailyTrends,
   outcomes,
   queueHealth,
   stuckJobs,
@@ -86,6 +87,17 @@ export function createDashboardServer(
         return topErrors(prisma, since(), limit);
       case '/api/suspect':
         return suspectSuccesses(prisma, since(), limit);
+      case '/api/daily':
+        return dailyTrends(
+          prisma,
+          // Whole UTC days, so the first day is not cut short.
+          Math.floor(
+            (now() - param(query, 'days', 90, 1, 3650) * 24 * HOUR) /
+              (24 * HOUR)
+          ) *
+            24 *
+            HOUR
+        );
       case '/api/stuck':
         return stuckJobs(prisma, {
           queuedHours: param(query, 'queuedHours', 6, 0, 24 * 90),

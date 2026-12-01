@@ -274,6 +274,68 @@ describe('dashboard server', () => {
     assert.deepEqual(body.emptyOutputs, []);
   });
 
+  it('counts jobs per day, runner and state, with error types and unfinished peaks', async () => {
+    const day = (d: string): number => Date.parse(`${d}T00:00:00Z`);
+    const { body } = (await get('/api/daily?days=7')) as {
+      body: { states: unknown[]; errorTypes: unknown[]; unfinished: unknown[] };
+    };
+    assert.deepEqual(body.states, [
+      { day: day('2026-11-29'), runner: 'slurm', state: 'error', jobs: 1 },
+      {
+        day: day('2026-12-01'),
+        runner: '(not dispatched)',
+        state: 'error',
+        jobs: 1,
+      },
+      { day: day('2026-12-01'), runner: 'anvil', state: 'ok', jobs: 2 },
+      { day: day('2026-12-01'), runner: 'slurm', state: 'error', jobs: 2 },
+      { day: day('2026-12-01'), runner: 'slurm', state: 'ok', jobs: 1 },
+    ]);
+    assert.deepEqual(body.errorTypes, [
+      {
+        day: day('2026-11-29'),
+        runner: 'slurm',
+        errorType: '(no details)',
+        jobs: 1,
+      },
+      {
+        day: day('2026-12-01'),
+        runner: '(not dispatched)',
+        errorType: 'not_dispatched',
+        jobs: 1,
+      },
+      {
+        day: day('2026-12-01'),
+        runner: 'slurm',
+        errorType: '(no details)',
+        jobs: 1,
+      },
+      {
+        day: day('2026-12-01'),
+        runner: 'slurm',
+        errorType: 'exit_code_2',
+        jobs: 1,
+      },
+    ]);
+    // The peak over the day's two snapshots, summed over tools per snapshot.
+    assert.deepEqual(body.unfinished, [
+      {
+        day: day('2026-12-01'),
+        runner: '(not dispatched)',
+        state: 'new',
+        peak: 4000,
+      },
+      { day: day('2026-12-01'), runner: 'anvil', state: 'queued', peak: 2 },
+      { day: day('2026-12-01'), runner: 'slurm', state: 'queued', peak: 3 },
+      { day: day('2026-12-01'), runner: 'slurm', state: 'running', peak: 1 },
+    ]);
+    // Whole UTC days: one day back starts at 11-30 00:00, without 11-29.
+    const recent = (await get('/api/daily?days=1')) as {
+      body: { states: Array<{ day: number }> };
+    };
+    assert.ok(recent.body.states.every((r) => r.day === day('2026-12-01')));
+  });
+
   it('lists groups over the stuck thresholds from the latest snapshot', async () => {
     const { body } = (await get(
       '/api/stuck?queuedHours=6&runningHours=48'
