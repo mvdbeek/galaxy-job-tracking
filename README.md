@@ -247,6 +247,50 @@ Then `npm run build`, `systemctl --user daemon-reload` and
 On the first start, the fetcher reads `LOOKBACK_HOURS` back, one chunk at a
 time, and the cursor survives restarts.
 
+## Diagnostic dashboard
+
+`node dist/index.js dashboard` serves a dashboard with four sections. It only
+reads the database and needs no Galaxy key, so it can run next to the tracker
+with the same environment file:
+
+- **Queue health per runner**, from the hourly snapshots: queued and running
+  jobs, the age of the oldest queued job, and jobs dispatched but never
+  handed over.
+- **Outcomes and top errors**: the error rate and failed jobs per runner over
+  time, and the most common errors by runner, tool and type, with the latest
+  job and its message.
+- **Suspect successes**: ok jobs without an exit code (on Main, anvil jobs
+  whose container broke), and empty outputs of ok jobs that were sized.
+- **Stuck and orphaned jobs**: groups in the latest snapshot queued or
+  running for longer than adjustable thresholds, with the oldest job.
+
+The server is plain `node:http` with a JSON API under `/api/` (`queue`,
+`outcomes`, `errors`, `suspect`, `stuck`, with `hours` and the thresholds as
+query parameters); the client in `dashboard/` draws the charts with Chart.js,
+served from `node_modules`. The page refreshes every five minutes.
+
+It listens on `DASHBOARD_HOST:DASHBOARD_PORT`, `127.0.0.1:8090` by default.
+There is no login, so keep it on loopback and publish it on the tailnet, for
+example with `tailscale serve --bg 8090`.
+
+`~/.config/systemd/user/galaxy-job-tracking-dashboard.service`:
+
+```ini
+[Unit]
+Description=galaxy-job-tracking dashboard
+After=network-online.target
+
+[Service]
+WorkingDirectory=/path/to/galaxy-job-tracking
+EnvironmentFile=/path/to/main.env
+ExecStart=/usr/bin/env node dist/index.js dashboard
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
 ## Configuration Options
 
 | Environment Variable | Description | Default |
@@ -270,6 +314,8 @@ time, and the cursor survives restarts.
 | `QUEUE_STATES` | Comma-separated states counted. `paused` and `waiting` pile up on purpose and are left out | `new,queued,running` |
 | `QUEUE_STALE_HOURS` | A job this long in its state counts as stale | `24` |
 | `QUEUE_LOOKBACK_DAYS` | Unfinished jobs not updated for longer are not looked for | `365` |
+| `DASHBOARD_HOST` | Address the dashboard listens on | `127.0.0.1` |
+| `DASHBOARD_PORT` | Port the dashboard listens on | `8090` |
 | `NODE_ENV` | Environment mode | `development` |
 | `LOG_LEVEL` | Logging level | `info` |
 

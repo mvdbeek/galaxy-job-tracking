@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+  <title>Galaxy Job Diagnostics</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Galaxy job diagnostics</h1>
+      <p id="status" class="muted">Loading…</p>
+    </div>
+    <div class="controls">
+      <label>Range
+        <select id="range">
+          <option value="24">24 hours</option>
+          <option value="48" selected>48 hours</option>
+          <option value="168">7 days</option>
+          <option value="720">30 days</option>
+        </select>
+      </label>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <nav>
+    <a href="#queue">Queue health</a>
+    <a href="#outcomes">Outcomes &amp; errors</a>
+    <a href="#suspect">Suspect successes</a>
+    <a href="#stuck">Stuck jobs</a>
+  </nav>
+
+  <main>
+    <section id="queue">
+      <h2>Queue health per runner</h2>
+      <p class="muted">From the hourly snapshots of unfinished jobs. A runner that keeps a queue while
+        running nothing, or whose oldest queued job keeps ageing, is not taking jobs. Dispatched but not
+        submitted means Galaxy never handed the job over (as in the 11-27 Celery stall).</p>
+      <div class="grid">
+        <figure><figcaption>Queued jobs</figcaption><div class="chart"><canvas id="queue-queued"></canvas></div></figure>
+        <figure><figcaption>Running jobs</figcaption><div class="chart"><canvas id="queue-running"></canvas></div></figure>
+        <figure><figcaption>Oldest queued job (hours)</figcaption><div class="chart"><canvas id="queue-age"></canvas></div></figure>
+        <figure><figcaption>Dispatched but not submitted</figcaption><div class="chart"><canvas id="queue-unsubmitted"></canvas></div></figure>
+      </div>
+    </section>
+
+    <section id="outcomes">
+      <h2>Outcomes and top errors</h2>
+      <div class="grid">
+        <figure><figcaption>Error rate per runner (%)</figcaption><div class="chart"><canvas id="outcome-rate"></canvas></div></figure>
+        <figure><figcaption>Failed jobs per runner</figcaption><div class="chart"><canvas id="outcome-errors"></canvas></div></figure>
+      </div>
+      <h3>Top errors</h3>
+      <p class="muted">Grouped by runner, tool and error type; the message is from the most recent job.
+        <q>(not dispatched)</q> failed before a handler gave them a runner, e.g. on a TPV fail rule.</p>
+      <div class="table-wrap"><table id="errors-table"></table></div>
+    </section>
+
+    <section id="suspect">
+      <h2>Suspect successes</h2>
+      <p class="muted">Jobs Galaxy recorded as ok without an exit code, which on Main only happens when
+        a job's container broke and Pulsar found no return code (anvil's shared cvmfsexec tree); and
+        sized outputs of ok jobs that are empty.</p>
+      <div class="grid">
+        <figure><figcaption>Ok jobs without an exit code (% per day)</figcaption><div class="chart"><canvas id="suspect-daily"></canvas></div></figure>
+      </div>
+      <h3>Ok without an exit code, by tool</h3>
+      <div class="table-wrap"><table id="suspect-tools"></table></div>
+      <h3>Empty outputs of ok jobs</h3>
+      <div class="table-wrap"><table id="suspect-empty"></table></div>
+    </section>
+
+    <section id="stuck">
+      <h2>Stuck and orphaned jobs</h2>
+      <p class="muted" id="stuck-note"></p>
+      <div class="controls inline">
+        <label>Queued over <input id="queued-hours" type="number" min="0" value="6"> h</label>
+        <label>Running over <input id="running-hours" type="number" min="0" value="48"> h</label>
+        <label>Undispatched over <input id="new-hours" type="number" min="0" value="0"> h <span class="muted">(0 = hide)</span></label>
+      </div>
+      <div class="table-wrap"><table id="stuck-table"></table></div>
+    </section>
+  </main>
+
+  <script src="chart.umd.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

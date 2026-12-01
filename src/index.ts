@@ -5,14 +5,20 @@ import { aggregator } from './services/aggregator';
 import { database, type QueueGroup } from './services/database';
 import { QUEUE_CURSOR } from './services/queue-snapshot';
 import { jobFetcher } from './services/job-fetcher';
-import { config, validateConfig } from './config';
+import { PrismaClient } from '@prisma/client';
+import { createDashboardServer } from './dashboard/server';
+import { config, validateConfig, validateDashboardConfig } from './config';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const command = args[0];
 
   try {
-    validateConfig();
+    if (command === 'dashboard') {
+      validateDashboardConfig();
+    } else {
+      validateConfig();
+    }
   } catch (error) {
     console.error('Configuration error:', error instanceof Error ? error.message : error);
     process.exit(1);
@@ -75,6 +81,10 @@ async function main(): Promise<void> {
 
       case 'queue':
         await showQueue(args[1]);
+        break;
+
+      case 'dashboard':
+        serveDashboard();
         break;
 
       case 'refetch-errors': {
@@ -395,6 +405,25 @@ async function refetchErrors(runner: string, since?: string): Promise<void> {
   await database.disconnect();
 }
 
+// Serves the diagnostic dashboard until stopped. Only reads the database.
+function serveDashboard(): void {
+  const prisma = new PrismaClient();
+  const server = createDashboardServer(prisma, {
+    galaxyUrl: config.galaxy.url,
+  });
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      server.close();
+      prisma.$disconnect().finally(() => process.exit(0));
+    });
+  }
+  server.listen(config.dashboard.port, config.dashboard.host, () => {
+    console.log(
+      `Dashboard on http://${config.dashboard.host}:${config.dashboard.port}/`
+    );
+  });
+}
+
 function showUsage(): void {
   console.log(`
 Galaxy Job Tracking System
@@ -417,6 +446,8 @@ Commands:
   refetch-errors <runner> [since]  Fetch details again for failed jobs on <runner>
                                  stored without tool_stderr (default: last 30 days);
                                  3 Galaxy requests per job
+  dashboard                      Serve the diagnostic dashboard (read-only) on
+                                 DASHBOARD_HOST:DASHBOARD_PORT (default 127.0.0.1:8090)
 
 Examples:
   npm run dev start
