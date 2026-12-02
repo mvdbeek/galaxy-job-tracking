@@ -5,7 +5,7 @@ import { aggregator } from './services/aggregator';
 import { database, type QueueGroup } from './services/database';
 import { QUEUE_CURSOR } from './services/queue-snapshot';
 import { jobFetcher } from './services/job-fetcher';
-import { PrismaClient } from '@prisma/client';
+import { createPrismaClient } from './services/sqlite';
 import { createDashboardServer } from './dashboard/server';
 import { SECTIONS, listDashboardEvents } from './dashboard/queries';
 import { defaultPaths, readDeploys } from './services/git-events';
@@ -505,7 +505,7 @@ async function manageEvents(args: string[]): Promise<void> {
       }
       console.log(`Removed event ${id}`);
     } else if (action === 'list') {
-      const prisma = new PrismaClient();
+      const prisma = createPrismaClient();
       try {
         for (const event of await listDashboardEvents(prisma)) {
           const sections = event.sections.join(',') || '-';
@@ -526,7 +526,7 @@ async function manageEvents(args: string[]): Promise<void> {
 
 // Recomputes every error's cause and signature; no Galaxy requests.
 async function reclassify(): Promise<void> {
-  const prisma = new PrismaClient();
+  const prisma = createPrismaClient();
   try {
     const counts = await reclassifyErrors(prisma, (done) => {
       if (done % 10000 === 0) {
@@ -556,7 +556,7 @@ async function classifyErrors(args: string[]): Promise<void> {
   // Claude Code's default model unless CLASSIFY_MODEL names one.
   const model = process.env.CLASSIFY_MODEL || undefined;
   const batchSize = parseInt(process.env.CLASSIFY_BATCH_SIZE || '15', 10);
-  const prisma = new PrismaClient();
+  const prisma = createPrismaClient();
   try {
     const clusters = await unclassifiedClusters(prisma, since, limit);
     const jobs = clusters.reduce((sum, c) => sum + c.jobs, 0);
@@ -593,7 +593,7 @@ async function classifyErrors(args: string[]): Promise<void> {
 
 // Serves the diagnostic dashboard until stopped. Only reads the database.
 function serveDashboard(): void {
-  const prisma = new PrismaClient();
+  const prisma = createPrismaClient();
   const server = createDashboardServer(prisma, {
     galaxyUrl: config.galaxy.url,
   });

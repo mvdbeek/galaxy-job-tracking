@@ -5,10 +5,13 @@ import { aggregator } from './aggregator';
 import { database } from './database';
 import { config } from '../config';
 import { pollCronExpression } from '../utils/cron';
+import { isStuckConnection } from './sqlite';
 
 export class SchedulerService {
   private isRunning = false;
   private isFetching = false;
+  // Replaced in tests.
+  exit: (code: number) => never = (code) => process.exit(code);
 
   async start(): Promise<void> {
     if (this.isRunning) {
@@ -92,8 +95,10 @@ export class SchedulerService {
       if (result.errors.length > 0) {
         console.error('Errors during job fetching:', result.errors);
       }
+      this.exitIfStuck(result.errors.map((e) => e.error));
     } catch (error) {
       console.error('Failed to run job fetching:', error);
+      this.exitIfStuck([error]);
     }
     // After the poll, not on a cron of its own, so the two never send
     // requests to Galaxy at the same time.
@@ -104,8 +109,21 @@ export class SchedulerService {
       }
     } catch (error) {
       console.error('Failed to take queue snapshot:', error);
+      this.exitIfStuck([error]);
     } finally {
       this.isFetching = false;
+    }
+  }
+
+  // A connection stuck in a failed transaction holds the write lock until
+  // the process ends, so exit and let systemd start a fresh one; the fetch
+  // cursor only advances on success, so nothing is skipped.
+  private exitIfStuck(errors: unknown[]): void {
+    if (errors.some(isStuckConnection)) {
+      console.error(
+        'Database connection is stuck in a failed transaction, exiting'
+      );
+      this.exit(1);
     }
   }
 
