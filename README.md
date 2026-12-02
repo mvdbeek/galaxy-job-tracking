@@ -296,6 +296,14 @@ Then `npm run build`, `systemctl --user daemon-reload` and
 On the first start, the fetcher reads `LOOKBACK_HOURS` back, one chunk at a
 time, and the cursor survives restarts.
 
+`Restart=on-failure` matters: if a write times out waiting for a lock part
+way through, Prisma leaves its transaction open and the connection holds the
+write lock for good, so the service exits and starts afresh rather than lock
+everyone else out. On start it switches the database to WAL, where readers
+such as the dashboard never block it; take copies with
+`sqlite3 main.db ".backup copy.db"`, since copying the file alone misses what
+is still in `main.db-wal`.
+
 ## Diagnostic dashboard
 
 `node dist/index.js dashboard` serves a dashboard with six sections. It only

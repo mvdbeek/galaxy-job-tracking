@@ -1,4 +1,5 @@
-import { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client';
+import { createPrismaClient, enableWal } from './sqlite';
 import type { GalaxyJob, GalaxyJobMetric } from './galaxy-client';
 import { parseGalaxyDateTime } from '../utils/galaxy-time';
 import { declaredOutputName } from '../utils/output-name';
@@ -70,11 +71,20 @@ export class DatabaseService {
   private prisma: PrismaClient;
 
   constructor() {
-    this.prisma = new PrismaClient();
+    this.prisma = createPrismaClient();
   }
 
   async connect(): Promise<void> {
     await this.prisma.$connect();
+    try {
+      const mode = await enableWal(this.prisma);
+      if (mode !== 'wal') {
+        console.warn(`SQLite journal mode is ${mode}, not wal`);
+      }
+    } catch (error) {
+      // Needs a moment without other connections; the next start retries.
+      console.warn('Could not switch SQLite to WAL:', error);
+    }
   }
 
   async disconnect(): Promise<void> {
