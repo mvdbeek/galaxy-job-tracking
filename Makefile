@@ -54,9 +54,15 @@ endef
 .PHONY: restart restart-tracker restart-dashboard stop stop-tracker \
 	stop-dashboard status logs build migrate check-env
 
+# The prerequisites below run in the order listed.
+.NOTPARALLEL:
+
 restart: restart-tracker restart-dashboard
 
-restart-tracker: check-env build migrate stop-tracker
+# Migrate only once the tracker has stopped: it is the one writer, and a
+# migration waiting on its write lock fails with "database is locked". If the
+# migration fails, the tracker stays stopped.
+restart-tracker: check-env build stop-tracker migrate
 	$(RUN) --unit=$(TRACKER_UNIT) --description='galaxy-job-tracking' \
 		$(NODE) dist/index.js start
 	@echo "Started $(TRACKER_UNIT); make logs to follow it"
