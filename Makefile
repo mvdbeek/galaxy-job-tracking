@@ -53,6 +53,28 @@ define stop
 	fi
 endef
 
+# $(call start,unit,description,command): start the unit from its unit file
+# if it has one (systemd-run cannot reuse that name), refusing when the file
+# runs another checkout; otherwise as a transient unit.
+define start
+	@if [ -n "$$(systemctl --user show -P FragmentPath $(1))" ]; then \
+		dir=$$(systemctl --user show -P WorkingDirectory $(1)); \
+		if [ "$$dir" != "$(CURDIR)" ]; then \
+			echo "$(1) has a unit file that runs from $$dir," \
+				"not $(CURDIR); fix its WorkingDirectory with" \
+				"'systemctl --user edit --full $(1)'" >&2; \
+			exit 1; \
+		fi; \
+		echo "systemctl --user start $(1)"; \
+		systemctl --user start $(1); \
+	else \
+		echo "systemd-run --user --unit=$(1) ... dist/index.js $(3)"; \
+		$(RUN) --unit=$(1) --description='$(2)' \
+			$(NODE) dist/index.js $(3); \
+	fi
+	@echo "Started $(1); make logs to follow it"
+endef
+
 .PHONY: restart restart-tracker restart-dashboard start-tracker \
 	start-dashboard stop stop-tracker stop-dashboard status logs build \
 	migrate check-env
@@ -72,15 +94,10 @@ restart-tracker: check-env build stop-tracker start-tracker
 restart-dashboard: check-env build stop-dashboard start-dashboard
 
 start-tracker: check-env
-	$(RUN) --unit=$(TRACKER_UNIT) --description='galaxy-job-tracking' \
-		$(NODE) dist/index.js start
-	@echo "Started $(TRACKER_UNIT); make logs to follow it"
+	$(call start,$(TRACKER_UNIT),galaxy-job-tracking,start)
 
 start-dashboard: check-env
-	$(RUN) --unit=$(DASHBOARD_UNIT) \
-		--description='galaxy-job-tracking dashboard' \
-		$(NODE) dist/index.js dashboard
-	@echo "Started $(DASHBOARD_UNIT); make logs to follow it"
+	$(call start,$(DASHBOARD_UNIT),galaxy-job-tracking dashboard,dashboard)
 
 stop: stop-tracker stop-dashboard
 

@@ -326,7 +326,9 @@ port and two trackers do not write to the same database. Only `make restart`
 migrates, with both stopped: Prisma's migration engine takes SQLite's
 exclusive lock and fails with "database is locked" while any other process,
 even the read-only dashboard, has the database open. Transient units do
-not come back after a reboot; install the unit file above for that.
+not come back after a reboot; install the unit file above for that. When a
+unit has a unit file, make starts it with `systemctl --user start` instead,
+and refuses if the file's `WorkingDirectory` is not the checkout make runs in.
 
 ## Diagnostic dashboard
 
