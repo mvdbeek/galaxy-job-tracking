@@ -4,9 +4,11 @@
 # the shell that started them, log to the journal, and systemd starts the
 # tracker afresh when it exits on a stuck database connection.
 #
-#   make restart             install if needed, build, migrate, restart both
-#   make restart-tracker     the same for the tracker only
-#   make restart-dashboard   the same for the dashboard only
+#   make restart             install if needed, build, stop both, migrate,
+#                            start both
+#   make restart-tracker     install if needed, build, restart the tracker
+#                            only, without migrating
+#   make restart-dashboard   the same for the dashboard
 #   make stop | status | logs
 #
 # The configuration comes from ENV_FILE: KEY=value lines without quotes, which
@@ -33,7 +35,7 @@ match = ^[^ ]*node ([^ ]*/)?dist/index\.js $(1)$$
 # started by hand, which would otherwise keep the dashboard's port or run a
 # second tracker against the database.
 define stop
-	-systemctl --user stop $(1) 2>/dev/null
+	@systemctl --user stop $(1) 2>/dev/null || true
 	@pids=$$(pgrep -u "$$(id -u)" -f '$(call match,$(2))'); \
 	if [ -n "$$pids" ]; then \
 		echo "Stopping '$(2)' started outside systemd: $$pids"; \
@@ -51,23 +53,30 @@ define stop
 	fi
 endef
 
-.PHONY: restart restart-tracker restart-dashboard stop stop-tracker \
-	stop-dashboard status logs build migrate check-env
+.PHONY: restart restart-tracker restart-dashboard start-tracker \
+	start-dashboard stop stop-tracker stop-dashboard status logs build \
+	migrate check-env
 
 # The prerequisites below run in the order listed.
 .NOTPARALLEL:
 
-restart: restart-tracker restart-dashboard
+# Prisma's migration engine sets locking_mode=EXCLUSIVE, so it fails with
+# "database is locked" while any other process has the database open, the
+# dashboard's reads included: migrate only with both stopped. If the
+# migration fails, both stay stopped.
+restart: check-env build stop migrate start-tracker start-dashboard
 
-# Migrate only once the tracker has stopped: it is the one writer, and a
-# migration waiting on its write lock fails with "database is locked". If the
-# migration fails, the tracker stays stopped.
-restart-tracker: check-env build stop-tracker migrate
+# These two do not migrate; use make restart after a schema change.
+restart-tracker: check-env build stop-tracker start-tracker
+
+restart-dashboard: check-env build stop-dashboard start-dashboard
+
+start-tracker: check-env
 	$(RUN) --unit=$(TRACKER_UNIT) --description='galaxy-job-tracking' \
 		$(NODE) dist/index.js start
 	@echo "Started $(TRACKER_UNIT); make logs to follow it"
 
-restart-dashboard: check-env build stop-dashboard
+start-dashboard: check-env
 	$(RUN) --unit=$(DASHBOARD_UNIT) \
 		--description='galaxy-job-tracking dashboard' \
 		$(NODE) dist/index.js dashboard

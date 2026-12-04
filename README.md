@@ -312,8 +312,8 @@ policy. The configuration is read from
 `~/.config/galaxy-job-tracking/main.env` (override with `ENV_FILE=...`).
 
 ```bash
-make restart             # install if package-lock.json changed, build, migrate, restart both
-make restart-tracker     # or only one of them
+make restart             # install if package-lock.json changed, build, stop both, migrate, start both
+make restart-tracker     # or only one of them, without migrating
 make restart-dashboard
 make status              # the units, and any copies started by hand
 make logs                # follow both in the journal
@@ -322,7 +322,10 @@ make stop
 
 A restart also stops `node dist/index.js start` or `dashboard` started by hand
 outside systemd, from any checkout, so the old dashboard does not keep the
-port and two trackers do not write to the same database. Transient units do
+port and two trackers do not write to the same database. Only `make restart`
+migrates, with both stopped: Prisma's migration engine takes SQLite's
+exclusive lock and fails with "database is locked" while any other process,
+even the read-only dashboard, has the database open. Transient units do
 not come back after a reboot; install the unit file above for that.
 
 ## Diagnostic dashboard
