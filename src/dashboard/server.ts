@@ -93,7 +93,13 @@ export function createDashboardServer(
       case '/api/errors':
         return topErrors(prisma, since(), limit);
       case '/api/causes':
-        return causes(prisma, since(), limit);
+        return causes(prisma, since(), limit, {
+          until: query.has('until')
+            ? param(query, 'until', 0, 0, Number.MAX_SAFE_INTEGER)
+            : undefined,
+          cause: query.get('cause') || undefined,
+          runner: query.get('runner') || undefined,
+        });
       case '/api/suspect':
         return suspectSuccesses(prisma, since(), limit);
       case '/api/daily': {

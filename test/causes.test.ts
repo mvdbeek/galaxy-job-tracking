@@ -293,6 +293,34 @@ describe('error causes', () => {
     assert.equal(total('admin'), 2);
     // Jobs without an error row (here the suspects' failures) are unclassified.
     assert.equal(total('unclassified'), 15);
+
+    // Narrowed to one cause, the tables keep only its jobs; the daily
+    // counts stay whole for the chart.
+    const user = await causes(prisma, Date.parse('2026-11-01T00:00:00Z'), 50, {
+      cause: 'user',
+      until: Date.parse('2026-12-01T00:00:00Z'),
+    });
+    assert.deepEqual(
+      user.signatures.map((s) => s.toolId),
+      [FASTTREE]
+    );
+    assert.deepEqual(
+      user.failedJobs.map((j) => j.jobId).sort(),
+      [1, 2, 3].map((n) => n.toString(16).padStart(16, '0'))
+    );
+    assert.deepEqual(user.daily, result.daily);
+    const none = await causes(prisma, Date.parse('2026-11-01T00:00:00Z'), 50, {
+      until: Date.parse('2026-11-02T00:00:00Z'),
+    });
+    assert.deepEqual([none.signatures, none.failedJobs], [[], []]);
+    const stampede = await causes(
+      prisma,
+      Date.parse('2026-11-01T00:00:00Z'),
+      50,
+      { runner: 'stampede3' }
+    );
+    assert.ok(stampede.failedJobs.every((j) => j.toolId === 'busco'));
+    assert.equal(stampede.failedJobs.length, 5);
   });
 
   it('drops noise from excerpts and keeps the tail', () => {

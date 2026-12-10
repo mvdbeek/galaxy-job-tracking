@@ -242,6 +242,19 @@ describe('dashboard server', () => {
     );
     const iqtree = errors.find((e) => e.errorType === 'exit_code_2');
     assert.equal(iqtree?.message, 'IQ-TREE failed');
+
+    // The cause tables narrow to a day and runner; the daily counts don't.
+    const until = Date.parse('2026-11-30T00:00:00Z');
+    const { body: narrowed } = (await get(
+      `/api/causes?hours=2160&runner=slurm&until=${until}`
+    )) as {
+      body: { daily: unknown[]; failedJobs: Array<{ jobId: string }> };
+    };
+    assert.deepEqual(
+      narrowed.failedJobs.map((j) => j.jobId),
+      [jobs[6].id]
+    );
+    assert.equal(narrowed.daily.length > 1, true);
   });
 
   it('flags ok jobs without an exit code', async () => {
