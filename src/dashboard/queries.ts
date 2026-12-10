@@ -455,6 +455,23 @@ export interface Suspect {
   otherErrors: number;
 }
 
+export interface FailedJob {
+  jobId: string;
+  toolId: string;
+  runner: string;
+  cause: string;
+  updatedTime: number;
+  keyLine: string | null;
+}
+
+// Narrows the tables (not the daily counts) to a window, a cause and a
+// runner, e.g. one day's bar segment clicked in the chart.
+export interface CauseFilter {
+  until?: number;
+  cause?: string;
+  runner?: string;
+}
+
 export interface Causes {
   daily: Array<{ day: number; runner: string; cause: string; jobs: number }>;
   signatures: CauseSignature[];
@@ -462,6 +479,8 @@ export interface Causes {
   wrapperSuspects: Suspect[];
   // Tools failing on one runner while working on the others.
   runnerSuspects: Suspect[];
+  // The latest failed jobs matching the filter.
+  failedJobs: FailedJob[];
 }
 
 const toolBaseOf = (toolId: string): string =>
@@ -470,9 +489,21 @@ const toolBaseOf = (toolId: string): string =>
 export async function causes(
   prisma: PrismaClient,
   since: number,
-  limit: number
+  limit: number,
+  filter: CauseFilter = {}
 ): Promise<Causes> {
   const day = 24 * HOUR;
+  const until =
+    filter.until === undefined
+      ? Prisma.empty
+      : Prisma.sql`AND j.updated_time < ${filter.until}`;
+  const untilBare =
+    filter.until === undefined
+      ? Prisma.empty
+      : Prisma.sql`AND updated_time < ${filter.until}`;
+  const narrow = Prisma.sql`${until}
+    ${filter.cause === undefined ? Prisma.empty : Prisma.sql`AND ${EFFECTIVE_CAUSE} = ${filter.cause}`}
+    ${filter.runner === undefined ? Prisma.empty : Prisma.sql`AND COALESCE(j.job_runner_name, ${NOT_DISPATCHED}) = ${filter.runner}`}`;
   const daily = await prisma.$queryRaw<Raw[]>`
     SELECT (j.updated_time / ${day}) * ${day} AS day,
       COALESCE(j.job_runner_name, ${NOT_DISPATCHED}) AS runner,
@@ -495,7 +526,7 @@ export async function causes(
     FROM jobs j
     JOIN job_errors e ON e.job_id = j.id
     LEFT JOIN error_signatures s ON s.signature = e.signature
-    WHERE j.state = 'error' AND j.updated_time >= ${since}
+    WHERE j.state = 'error' AND j.updated_time >= ${since} ${narrow}
     GROUP BY e.signature
     ORDER BY jobs DESC
     LIMIT ${limit}`;
@@ -503,7 +534,7 @@ export async function causes(
     SELECT tool_id, COUNT(*) AS jobs, SUM(state = 'error') AS errors,
       COUNT(DISTINCT CASE WHEN state = 'error' THEN history_id END) AS error_histories
     FROM jobs
-    WHERE updated_time >= ${since} AND state IN ('ok', 'error')
+    WHERE updated_time >= ${since} ${untilBare} AND state IN ('ok', 'error')
       AND job_runner_name IS NOT NULL
     GROUP BY tool_id`;
   const runners = await prisma.$queryRaw<Raw[]>`
@@ -511,9 +542,20 @@ export async function causes(
       SUM(state = 'error') AS errors,
       COUNT(DISTINCT CASE WHEN state = 'error' THEN history_id END) AS error_histories
     FROM jobs
-    WHERE updated_time >= ${since} AND state IN ('ok', 'error')
+    WHERE updated_time >= ${since} ${untilBare} AND state IN ('ok', 'error')
       AND job_runner_name IS NOT NULL
     GROUP BY tool_id, runner`;
+  const failed = await prisma.$queryRaw<Raw[]>`
+    SELECT j.id, j.tool_id, j.updated_time,
+      COALESCE(j.job_runner_name, ${NOT_DISPATCHED}) AS runner,
+      ${EFFECTIVE_CAUSE} AS effective_cause,
+      COALESCE(e.key_line, s.key_line) AS key_line
+    FROM jobs j
+    LEFT JOIN job_errors e ON e.job_id = j.id
+    LEFT JOIN error_signatures s ON s.signature = e.signature
+    WHERE j.state = 'error' AND j.updated_time >= ${since} ${narrow}
+    ORDER BY j.updated_time DESC
+    LIMIT ${limit}`;
 
   // Wrapper: one version fails at least 80% of at least 10 jobs, in 3 or
   // more histories, while the tool's other versions fail at most half.
@@ -605,5 +647,13 @@ export async function causes(
     })),
     wrapperSuspects: wrapperSuspects.sort(byErrors).slice(0, limit),
     runnerSuspects: runnerSuspects.sort(byErrors).slice(0, limit),
+    failedJobs: failed.map((row) => ({
+      jobId: String(row.id),
+      toolId: String(row.tool_id),
+      runner: String(row.runner),
+      cause: String(row.effective_cause),
+      updatedTime: num(row.updated_time),
+      keyLine: str(row.key_line),
+    })),
   };
 }

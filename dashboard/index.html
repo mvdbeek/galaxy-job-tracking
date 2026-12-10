@@ -238,13 +238,29 @@
               <option value="">All runners</option>
             </select>
           </label>
+          <label
+            >Cause
+            <select id="cause-cause">
+              <option value="">All causes</option>
+            </select>
+          </label>
         </div>
         <div class="grid">
           <figure>
-            <figcaption>Failed jobs per day by cause</figcaption>
+            <figcaption>
+              Failed jobs per day by cause. Click a bar segment to narrow the
+              tables below to that day and cause, or beside the bars for the
+              whole day; click again to clear.
+            </figcaption>
             <div class="chart"><canvas id="cause-daily"></canvas></div>
           </figure>
         </div>
+        <p id="cause-pick" class="pick" hidden>
+          <span id="cause-pick-text"></span>
+          <button id="cause-pick-clear" type="button">Show all</button>
+        </p>
+        <h3 id="cause-jobs-heading">Latest failed jobs</h3>
+        <div class="table-wrap"><table id="cause-jobs"></table></div>
         <h3>Most common error signatures</h3>
         <p class="muted">
           One row per tool and error line, with paths, numbers and quoted values

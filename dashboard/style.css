@@ -184,3 +184,14 @@ td a {
   color: var(--muted);
   font-style: italic;
 }
+
+.pick {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+.pick[hidden] {
+  display: none;
+}

@@ -38,6 +38,8 @@ const state = {
   events: [],
   // Sections whose cutoff the viewer picked, so a refresh keeps it.
   pickedCutoff: new Set(),
+  // The day (UTC midnight, ms) and cause picked in the cause chart.
+  causePick: { day: null, cause: '' },
 };
 const SECTIONS = ['queue', 'outcomes', 'suspect', 'stuck', 'trends', 'causes'];
 const CAUSE_COLORS = {
@@ -204,6 +206,14 @@ function lineChart(id, labels, datasets, options = {}) {
       animation: false,
       maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
+      onClick: options.onClick,
+      onHover: options.onClick
+        ? (event, elements) => {
+            event.native.target.style.cursor = elements.length
+              ? 'pointer'
+              : 'default';
+          }
+        : undefined,
       plugins: {
         eventLines: { times: options.times },
         legend: { labels: { color: text, boxWidth: 12 } },
@@ -650,39 +660,115 @@ function failedOf(errors, jobs) {
 }
 
 async function loadCauses(hours) {
+  const pick = state.causePick;
+  const cutoff = Number($('cutoff-causes').value) || 0;
+  const runner = $('cause-runner').value;
+  let filter = '';
+  if (pick.day !== null) {
+    filter += `&from=${Math.max(pick.day, cutoff)}&until=${pick.day + DAY_MS}`;
+  } else {
+    filter += fromParam('causes');
+  }
+  if (pick.cause) filter += `&cause=${encodeURIComponent(pick.cause)}`;
+  if (runner) filter += `&runner=${encodeURIComponent(runner)}`;
+  // The chart always shows the whole range; only the tables are narrowed.
   const data = await getJson(
     `/api/causes?hours=${Math.max(hours, 168)}&limit=40${fromParam('causes')}`
   );
+  const narrowed =
+    filter === fromParam('causes')
+      ? data
+      : await getJson(
+          `/api/causes?hours=${Math.max(hours, 168)}&limit=40${filter}`
+        );
   const select = $('cause-runner');
   const runners = [...new Set(data.daily.map((r) => r.runner))].sort();
-  const chosen = select.value;
   select.replaceChildren(new Option('All runners', ''));
   for (const r of runners) select.appendChild(new Option(r, r));
-  select.value = runners.includes(chosen) ? chosen : '';
-  const rows = select.value
+  select.value = runners.includes(runner) ? runner : '';
+  const byRunner = select.value
     ? data.daily.filter((r) => r.runner === select.value)
     : data.daily;
-  const days = dayRange(data.daily.map((r) => r.day));
-  const order = Object.keys(CAUSE_COLORS).filter((c) =>
-    rows.some((r) => r.cause === c)
+  const causeSelect = $('cause-cause');
+  const present = Object.keys(CAUSE_COLORS).filter((c) =>
+    byRunner.some((r) => r.cause === c)
   );
-  lineChart(
-    'cause-daily',
-    days.map(fmtDay),
-    stackByKey(
-      rows,
-      days,
-      'cause',
-      'jobs',
-      (c) => CAUSE_COLORS[c] || '#888',
-      order
-    ),
-    { type: 'bar', stacked: true, times: days }
+  causeSelect.replaceChildren(new Option('All causes', ''));
+  for (const c of present) causeSelect.appendChild(new Option(c, c));
+  causeSelect.value = present.includes(pick.cause) ? pick.cause : '';
+  // One cause alone gets its own scale, so small ones are readable.
+  const rows = pick.cause
+    ? byRunner.filter((r) => r.cause === pick.cause)
+    : byRunner;
+  const days = dayRange(data.daily.map((r) => r.day));
+  const order = present.filter((c) => rows.some((r) => r.cause === c));
+  const datasets = stackByKey(
+    rows,
+    days,
+    'cause',
+    'jobs',
+    (c) => CAUSE_COLORS[c] || '#888',
+    order
+  );
+  if (pick.day !== null) {
+    // Fade the days not picked.
+    for (const ds of datasets) {
+      const color = ds.backgroundColor;
+      ds.backgroundColor = days.map((d) =>
+        d === pick.day ? color : `${color}40`
+      );
+    }
+  }
+  lineChart('cause-daily', days.map(fmtDay), datasets, {
+    type: 'bar',
+    stacked: true,
+    times: days,
+    onClick: (event, elements, chart) => {
+      if (!elements.length) return;
+      const day = days[elements[0].index];
+      const hit = chart.getElementsAtEventForMode(
+        event,
+        'nearest',
+        { intersect: true },
+        false
+      );
+      const cause = hit.length ? datasets[hit[0].datasetIndex].label : '';
+      // A second click on the same pick clears it.
+      const same = pick.day === day && pick.cause === cause;
+      state.causePick = same ? { day: null, cause: '' } : { day, cause };
+      reloadCauses();
+    },
+  });
+  showCausePick();
+
+  const failedHeading = $('cause-jobs-heading');
+  failedHeading.textContent =
+    pick.day !== null || pick.cause
+      ? `Failed jobs (${describePick()}, latest 40)`
+      : 'Latest failed jobs';
+  renderTable(
+    'cause-jobs',
+    [
+      { title: 'Finished', value: (j) => fmtTime(j.updatedTime) },
+      {
+        title: 'Cause',
+        value: (j) => {
+          const span = document.createElement('span');
+          span.textContent = j.cause;
+          span.style.color = CAUSE_COLORS[j.cause] || '';
+          span.style.fontWeight = '600';
+          return span;
+        },
+      },
+      { title: 'Tool', value: (j) => shortTool(j.toolId), cls: 'tool' },
+      { title: 'Runner', value: (j) => j.runner },
+      { title: 'Error line', value: (j) => j.keyLine || '', cls: 'msg' },
+      { title: 'Job', value: (j) => jobLink(j.jobId) },
+    ],
+    narrowed.failedJobs,
+    'No failed jobs match.'
   );
 
-  const signatures = select.value
-    ? data.signatures.filter((s) => s.runners.split(',').includes(select.value))
-    : data.signatures;
   renderTable(
     'cause-signatures',
     [
@@ -711,8 +797,8 @@ async function loadCauses(hours) {
       { title: 'Error line', value: (s) => s.keyLine || '', cls: 'msg' },
       { title: 'Latest job', value: (s) => jobLink(s.jobId) },
     ],
-    signatures,
-    'No failed jobs in this period.'
+    narrowed.signatures,
+    'No failed jobs match.'
   );
   renderTable(
     'cause-wrapper',
@@ -727,7 +813,7 @@ async function loadCauses(hours) {
         cls: 'num',
       },
     ],
-    data.wrapperSuspects,
+    narrowed.wrapperSuspects,
     'No tool version stands out.'
   );
   renderTable(
@@ -747,8 +833,32 @@ async function loadCauses(hours) {
         cls: 'num',
       },
     ],
-    data.runnerSuspects,
+    narrowed.runnerSuspects,
     'No tool fails on one runner only.'
+  );
+}
+
+function describePick() {
+  const { day, cause } = state.causePick;
+  const parts = [];
+  if (day !== null) parts.push(fmtDay(day));
+  if (cause) parts.push(cause);
+  if ($('cause-runner').value) parts.push($('cause-runner').value);
+  return parts.join(' · ');
+}
+
+function showCausePick() {
+  const { day, cause } = state.causePick;
+  const active = day !== null || cause;
+  $('cause-pick').hidden = !active;
+  $('cause-pick-text').textContent = active
+    ? `Tables show ${describePick()}.`
+    : '';
+}
+
+function reloadCauses() {
+  loadCauses(Number($('range').value)).catch(
+    (e) => ($('status').textContent = e.message)
   );
 }
 
@@ -827,11 +937,15 @@ function init() {
     reloadTrends();
   });
   $('trend-runner').addEventListener('change', reloadTrends);
-  $('cause-runner').addEventListener('change', () =>
-    loadCauses(Number($('range').value)).catch(
-      (e) => ($('status').textContent = e.message)
-    )
-  );
+  $('cause-runner').addEventListener('change', reloadCauses);
+  $('cause-cause').addEventListener('change', () => {
+    state.causePick = { ...state.causePick, cause: $('cause-cause').value };
+    reloadCauses();
+  });
+  $('cause-pick-clear').addEventListener('click', () => {
+    state.causePick = { day: null, cause: '' };
+    reloadCauses();
+  });
   const loaders = {
     queue: () => loadQueue(Number($('range').value)),
     outcomes: () => loadOutcomes(Number($('range').value)),
